@@ -14,11 +14,36 @@ const NAV_ITEMS = [
   { href: '/settings', label: 'Perfil & Ajustes', icon: Settings, badge: null },
 ];
 
-export default function DesktopSidebar() {
+interface DesktopSidebarProps {
+  userName?: string | null;
+  userEmail?: string | null;
+  userRole?: 'owner' | 'member';
+}
+
+function getInitials(name?: string | null, email?: string | null): string {
+  const src = (name || email || 'AT').trim();
+  const parts = src.split(/\s+/);
+  if (parts.length >= 2) {
+    return `${parts[0][0] ?? ''}${parts[1][0] ?? ''}`.toUpperCase();
+  }
+  return src.slice(0, 2).toUpperCase();
+}
+
+export default function DesktopSidebar({ userName, userEmail, userRole }: DesktopSidebarProps) {
   const pathname = usePathname();
   const [isCrossModalOpen, setIsCrossModalOpen] = useState(false);
 
   const handleLogout = async () => {
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('workout-draft')) toRemove.push(k);
+      }
+      toRemove.forEach((k) => localStorage.removeItem(k));
+    } catch {
+      // ignore
+    }
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -116,11 +141,15 @@ export default function DesktopSidebar() {
           className="flex items-center gap-3 p-2.5 rounded-xl hover:bg-slate-800/60 transition-colors border border-slate-800/60"
         >
           <div className="w-8 h-8 rounded-lg bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center text-xs font-bold text-indigo-300">
-            AT
+            {getInitials(userName, userEmail)}
           </div>
           <div className="min-w-0 flex-1">
-            <p className="text-xs font-semibold text-slate-200 truncate">Atleta</p>
-            <p className="text-[10px] text-slate-400 truncate">Configurações & Strava</p>
+            <p className="text-xs font-semibold text-slate-200 truncate">
+              {userName || userEmail || 'Atleta'}
+            </p>
+            <p className="text-[10px] text-slate-400 truncate">
+              {userRole === 'owner' ? 'Admin • ' : ''}{userEmail || 'Configurações & Strava'}
+            </p>
           </div>
         </Link>
         <button

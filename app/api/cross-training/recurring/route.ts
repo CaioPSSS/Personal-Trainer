@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { Prisma } from '@prisma/client';
 import {
   syncPlannedCrossTraining,
@@ -13,13 +14,14 @@ import { shiftISODate, todayISO } from '@/lib/dates';
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
   try {
     const athlete = await prisma.athleteProfile.findUnique({
-      where: { id: 'singleton' },
+      where: { id: tenant.athleteProfileId },
       select: { recurringCrossTraining: true },
     });
 
@@ -35,9 +37,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
     const body = await req.json();
@@ -65,27 +69,27 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Save rules to AthleteProfile singleton
+    // Save rules to AthleteProfile
     await prisma.athleteProfile.upsert({
-      where: { id: 'singleton' },
+      where: { id: athleteProfileId },
       update: {
         recurringCrossTraining: validatedRules as unknown as Prisma.InputJsonValue,
       },
       create: {
-        id: 'singleton',
+        id: athleteProfileId,
         recurringCrossTraining: validatedRules as unknown as Prisma.InputJsonValue,
       },
     });
 
     // Synchronize planned events into future calendar (strictly >= today)
-    const syncResult = await syncPlannedCrossTraining('singleton');
+    const syncResult = await syncPlannedCrossTraining(athleteProfileId);
 
     // Rebalance strength workouts across the next 4 weeks around recurring cross-training commitments
     const today = todayISO();
     const rebalancedWeeks = [];
     for (const offset of [0, 7, 14, 21]) {
       try {
-        const res = await rebalanceWeekSchedule('singleton', shiftISODate(today, offset));
+        const res = await rebalanceWeekSchedule(athleteProfileId, shiftISODate(today, offset));
         rebalancedWeeks.push(res);
       } catch (err) {
         console.warn('[Recurring Cross-Training POST] Falha ao rebalancear semana:', err);

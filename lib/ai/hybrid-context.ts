@@ -33,23 +33,33 @@ export interface HybridCoachingContext {
  * Fetches cross-sport telemetry (running profile/plan/executions, cross-training 30d,
  * and DailyReadinessScore) for Analyst Coach, Master Coach, Running Coach, and Assistant Coach.
  */
-export async function fetchHybridCoachingContext(referenceDate?: string): Promise<HybridCoachingContext> {
-  const today = referenceDate ?? todayISO();
+export async function fetchHybridCoachingContext(
+  referenceDateOrAthleteId?: string,
+  referenceDateArg?: string
+): Promise<HybridCoachingContext> {
+  // Support both (referenceDate) and (athleteProfileId, referenceDate) cleanly
+  let athleteProfileId = 'singleton';
+  let today: string;
+  if (referenceDateArg !== undefined) {
+    athleteProfileId = referenceDateOrAthleteId || 'singleton';
+    today = referenceDateArg;
+  } else if (referenceDateOrAthleteId && /^\d{4}-\d{2}-\d{2}$/.test(referenceDateOrAthleteId)) {
+    today = referenceDateOrAthleteId;
+  } else {
+    if (referenceDateOrAthleteId) {
+      athleteProfileId = referenceDateOrAthleteId;
+    }
+    today = todayISO();
+  }
+
   const sixtyDaysAgo = shiftISODate(today, -60);
   const thirtyDaysAgo = shiftISODate(today, -30);
   const sevenDaysAgo = shiftISODate(today, -6);
   const threeDaysAgo = shiftISODate(today, -2);
 
-  const [
-    runningProfile,
-    activeRunningPlan,
-    recentRuns60d,
-    recentCross30d,
-    recentWorkouts7d,
-    recentWellness7d,
-  ] = await Promise.all([
-    prisma.runningProfile.findUnique({
-      where: { id: 'singleton' },
+  const runningProfileRecord =
+    (await prisma.runningProfile.findUnique({
+      where: { athleteProfileId },
       select: {
         id: true,
         primaryObjective: true,
@@ -61,41 +71,72 @@ export async function fetchHybridCoachingContext(referenceDate?: string): Promis
         weeklyRunsTarget: true,
         primaryTerrain: true,
       },
-    }),
-    prisma.runningPlan.findFirst({
-      where: { runningProfileId: 'singleton', status: 'active' },
-      include: {
-        sessions: {
-          orderBy: [{ weekNumber: 'asc' }, { scheduledDate: 'asc' }],
+    })) ??
+    (athleteProfileId === 'singleton'
+      ? await prisma.runningProfile.findUnique({
+          where: { id: 'singleton' },
           select: {
-            scheduledDate: true,
-            sessionType: true,
-            title: true,
-            totalDistanceKm: true,
-            status: true,
+            id: true,
+            primaryObjective: true,
+            weeklyVolumeKm: true,
+            currentPace5kSec: true,
+            currentPace10kSec: true,
+            injuryHistory: true,
+            availableDays: true,
+            weeklyRunsTarget: true,
+            primaryTerrain: true,
           },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    }),
-    prisma.runningExecution.findMany({
-      where: { runningProfileId: 'singleton', date: { gte: sixtyDaysAgo } },
-      orderBy: { date: 'desc' },
-      take: 40,
-      select: {
-        date: true,
-        distanceKm: true,
-        durationSeconds: true,
-        avgPaceSec: true,
-        avgHeartRate: true,
-        sessionRpe: true,
-        caloriesBurned: true,
-        source: true,
-        runningSession: { select: { sessionType: true } },
-      },
-    }),
+        })
+      : null);
+
+  const runningProfile = runningProfileRecord;
+  const runningProfileId = runningProfile?.id ?? null;
+
+  const [
+    activeRunningPlan,
+    recentRuns60d,
+    recentCross30d,
+    recentWorkouts7d,
+    recentWellness7d,
+  ] = await Promise.all([
+    runningProfileId
+      ? prisma.runningPlan.findFirst({
+          where: { runningProfileId, status: 'active' },
+          include: {
+            sessions: {
+              orderBy: [{ weekNumber: 'asc' }, { scheduledDate: 'asc' }],
+              select: {
+                scheduledDate: true,
+                sessionType: true,
+                title: true,
+                totalDistanceKm: true,
+                status: true,
+              },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        })
+      : Promise.resolve(null),
+    runningProfileId
+      ? prisma.runningExecution.findMany({
+          where: { runningProfileId, date: { gte: sixtyDaysAgo } },
+          orderBy: { date: 'desc' },
+          take: 40,
+          select: {
+            date: true,
+            distanceKm: true,
+            durationSeconds: true,
+            avgPaceSec: true,
+            avgHeartRate: true,
+            sessionRpe: true,
+            caloriesBurned: true,
+            source: true,
+            runningSession: { select: { sessionType: true } },
+          },
+        })
+      : Promise.resolve([]),
     prisma.crossTrainingActivity.findMany({
-      where: { athleteProfileId: 'singleton', date: { gte: thirtyDaysAgo } },
+      where: { athleteProfileId, date: { gte: thirtyDaysAgo } },
       orderBy: { date: 'desc' },
       take: 25,
       select: {
@@ -111,11 +152,11 @@ export async function fetchHybridCoachingContext(referenceDate?: string): Promis
       },
     }),
     prisma.workoutExecution.findMany({
-      where: { athleteProfileId: 'singleton', status: 'completed', date: { gte: sevenDaysAgo } },
+      where: { athleteProfileId, status: 'completed', date: { gte: sevenDaysAgo } },
       select: { date: true, sessionRpe: true },
     }),
     prisma.wellnessDaily.findMany({
-      where: { athleteProfileId: 'singleton', date: { gte: sevenDaysAgo } },
+      where: { athleteProfileId, date: { gte: sevenDaysAgo } },
       orderBy: { date: 'desc' },
       take: 7,
     }),

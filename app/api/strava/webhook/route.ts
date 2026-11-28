@@ -56,15 +56,24 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid subscription.' }, { status: 403 });
     }
 
-    const integration = await prisma.stravaIntegration.findUnique({
-      where: { id: 'singleton' },
-      select: { athleteStravaId: true },
-    });
-    const expectedOwnerId = integration?.athleteStravaId || STRAVA_CONFIG.defaultAthleteId || null;
-
-    if (!expectedOwnerId || Number(body.owner_id) !== expectedOwnerId) {
+    const ownerId = Number(body.owner_id);
+    if (!Number.isSafeInteger(ownerId) || ownerId <= 0) {
       return NextResponse.json({ error: 'Unknown athlete owner.' }, { status: 403 });
     }
+
+    const integration = await prisma.stravaIntegration.findUnique({
+      where: { athleteStravaId: ownerId },
+      select: { athleteStravaId: true, athleteProfileId: true },
+    });
+
+    const isDefaultFallback =
+      !integration && STRAVA_CONFIG.defaultAthleteId && ownerId === STRAVA_CONFIG.defaultAthleteId;
+
+    if (!integration && !isDefaultFallback) {
+      return NextResponse.json({ error: 'Unknown athlete owner.' }, { status: 403 });
+    }
+
+    const athleteProfileId = integration?.athleteProfileId || 'singleton';
 
     if (body.object_type === 'activity') {
       const activityId = Number(body.object_id);
@@ -75,8 +84,8 @@ export async function POST(req: NextRequest) {
       if (body.aspect_type === 'create' || body.aspect_type === 'update') {
         after(async () => {
           try {
-            const activity = await getActivity(activityId);
-            await syncActivityRecord(activity);
+            const activity = await getActivity(activityId, athleteProfileId);
+            await syncActivityRecord(activity, { athleteProfileId });
             console.log(`[Strava Webhook] Atividade ${activityId} processada com sucesso via after().`);
           } catch (err) {
             console.error(`[Strava Webhook] Erro ao sincronizar atividade ${activityId}:`, err);
@@ -87,7 +96,7 @@ export async function POST(req: NextRequest) {
           try {
             // Confirm deletion or sport change directly against Strava API before deleting local data
             try {
-              const activity = await getActivity(activityId);
+              const activity = await getActivity(activityId, athleteProfileId);
               if (isRunActivity(activity)) {
                 console.warn(
                   `[Strava Webhook] Evento delete ignorado: atividade ${activityId} ainda existe como corrida no Strava.`
@@ -105,7 +114,7 @@ export async function POST(req: NextRequest) {
               }
             }
 
-            await removeStravaActivity(activityId);
+            await removeStravaActivity(activityId, { athleteProfileId });
             console.log(`[Strava Webhook] Atividade ${activityId} removida com sucesso via after().`);
           } catch (err) {
             console.error(`[Strava Webhook] Erro ao remover atividade ${activityId}:`, err);

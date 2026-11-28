@@ -112,17 +112,47 @@ export interface MappedRunningExecution {
   title: string;
 }
 
+async function resolveRunningProfileId(athleteProfileId: string): Promise<string> {
+  const existing = await prisma.runningProfile.findUnique({
+    where: { athleteProfileId },
+    select: { id: true },
+  });
+  if (existing) return existing.id;
+
+  if (athleteProfileId === 'singleton') {
+    const legacy = await prisma.runningProfile.upsert({
+      where: { id: 'singleton' },
+      update: { athleteProfileId: 'singleton' },
+      create: { id: 'singleton', athleteProfileId: 'singleton' },
+      select: { id: true },
+    });
+    return legacy.id;
+  }
+
+  const created = await prisma.runningProfile.create({
+    data: { athleteProfileId },
+    select: { id: true },
+  });
+  return created.id;
+}
+
 /**
  * Retrieves a valid Strava access token, initializing with default credentials if needed,
  * and refreshing via Strava OAuth if within 5 minutes of expiration.
  */
-export async function getValidAccessToken(): Promise<string> {
+export async function getValidAccessToken(athleteProfileId = 'singleton'): Promise<string> {
   let integration = await prisma.stravaIntegration.findUnique({
-    where: { id: 'singleton' },
+    where: { athleteProfileId },
   });
+  if (!integration && athleteProfileId === 'singleton') {
+    integration = await prisma.stravaIntegration.findUnique({
+      where: { id: 'singleton' },
+    });
+  }
 
   if (!integration) {
     if (
+      athleteProfileId !== 'singleton' ||
       !STRAVA_CONFIG.defaultAccessToken ||
       !STRAVA_CONFIG.defaultRefreshToken ||
       !STRAVA_CONFIG.defaultAthleteId
@@ -171,7 +201,7 @@ export async function getValidAccessToken(): Promise<string> {
 
     const data = await res.json();
     const updated = await prisma.stravaIntegration.update({
-      where: { id: 'singleton' },
+      where: { id: integration.id },
       data: {
         accessToken: data.access_token,
         refreshToken: data.refresh_token,
@@ -218,7 +248,7 @@ export function getAuthorizationUrl(origin?: string, state?: string): string {
 /**
  * Exchanges authorization code for access and refresh tokens, saving to database.
  */
-export async function exchangeToken(code: string) {
+export async function exchangeToken(code: string, athleteProfileId = 'singleton') {
   if (!STRAVA_CONFIG.clientId || !STRAVA_CONFIG.clientSecret) {
     throw new Error('Credenciais do Strava (STRAVA_CLIENT_ID / STRAVA_CLIENT_SECRET) não configuradas no servidor.');
   }
@@ -246,31 +276,58 @@ export async function exchangeToken(code: string) {
   }
 
   await prisma.athleteProfile.upsert({
-    where: { id: 'singleton' },
+    where: { id: athleteProfileId },
     update: {},
-    create: { id: 'singleton', sessionDurationMin: 60 },
+    create: { id: athleteProfileId, sessionDurationMin: 60 },
   });
 
-  const upserted = await prisma.stravaIntegration.upsert({
-    where: { id: 'singleton' },
-    update: {
-      athleteProfileId: 'singleton',
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token,
-      expiresAt: data.expires_at,
-      athleteStravaId: athleteId,
-      scope: data.scope ?? STRAVA_CONFIG.scope,
-    },
-    create: {
-      id: 'singleton',
-      athleteProfileId: 'singleton',
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token,
-      expiresAt: data.expires_at,
-      athleteStravaId: athleteId,
-      scope: data.scope ?? STRAVA_CONFIG.scope,
-    },
+  const existingByStravaId = await prisma.stravaIntegration.findUnique({
+    where: { athleteStravaId: athleteId },
   });
+  if (
+    existingByStravaId &&
+    existingByStravaId.athleteProfileId &&
+    existingByStravaId.athleteProfileId !== athleteProfileId
+  ) {
+    throw new Error('Esta conta Strava já está vinculada a outro usuário.');
+  }
+
+  const existingForProfile = await prisma.stravaIntegration.findUnique({
+    where: { athleteProfileId },
+  });
+
+  const upserted = existingForProfile
+    ? await prisma.stravaIntegration.update({
+        where: { id: existingForProfile.id },
+        data: {
+          athleteProfileId,
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token,
+          expiresAt: data.expires_at,
+          athleteStravaId: athleteId,
+          scope: data.scope ?? STRAVA_CONFIG.scope,
+        },
+      })
+    : await prisma.stravaIntegration.upsert({
+        where: athleteProfileId === 'singleton' ? { id: 'singleton' } : { athleteProfileId },
+        update: {
+          athleteProfileId,
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token,
+          expiresAt: data.expires_at,
+          athleteStravaId: athleteId,
+          scope: data.scope ?? STRAVA_CONFIG.scope,
+        },
+        create: {
+          ...(athleteProfileId === 'singleton' ? { id: 'singleton' } : {}),
+          athleteProfileId,
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token,
+          expiresAt: data.expires_at,
+          athleteStravaId: athleteId,
+          scope: data.scope ?? STRAVA_CONFIG.scope,
+        },
+      });
 
   return { tokenData: data, integration: upserted };
 }
@@ -278,8 +335,11 @@ export async function exchangeToken(code: string) {
 /**
  * Fetches detailed activity by ID from Strava v3 API.
  */
-export async function getActivity(activityId: number | string): Promise<StravaActivity> {
-  const token = await getValidAccessToken();
+export async function getActivity(
+  activityId: number | string,
+  athleteProfileId = 'singleton'
+): Promise<StravaActivity> {
+  const token = await getValidAccessToken(athleteProfileId);
   const res = await fetchWithTimeout(`${STRAVA_CONFIG.apiBaseUrl}/activities/${activityId}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -298,9 +358,10 @@ export async function getActivity(activityId: number | string): Promise<StravaAc
 export async function getAthleteActivities(
   after?: number,
   before?: number,
-  perPage = 30
+  perPage = 30,
+  athleteProfileId = 'singleton'
 ): Promise<StravaActivity[]> {
-  const token = await getValidAccessToken();
+  const token = await getValidAccessToken(athleteProfileId);
   const params = new URLSearchParams();
   if (after) params.append('after', String(after));
   if (before) params.append('before', String(before));
@@ -351,12 +412,10 @@ export function mapStravaActivityToExecution(activity: StravaActivity): MappedRu
     activity.total_elevation_gain != null ? Number(activity.total_elevation_gain) : null;
   const temperature = activity.average_temp != null ? Number(activity.average_temp) : null;
 
-  // Calories extraction: Strava provides calories or kilojoules
+  // Calories extraction: use Strava's reported kcal only (never equate running power kilojoules with kcal)
   let caloriesBurned: number | null = null;
   if (activity.calories != null && Number(activity.calories) > 0) {
     caloriesBurned = Math.round(Number(activity.calories));
-  } else if (activity.kilojoules != null && Number(activity.kilojoules) > 0) {
-    caloriesBurned = Math.round(Number(activity.kilojoules));
   }
 
   // Splits extraction
@@ -472,13 +531,19 @@ export function pickBestSessionMatch(
  * Loads planned running sessions around a date, using the CalendarEvent date as the
  * effective date (so sessions rescheduled in the calendar are matched where they now live).
  */
-export async function findPlannedSessionCandidates(date: string): Promise<PlannedSessionCandidate[]> {
+export async function findPlannedSessionCandidates(
+  date: string,
+  athleteProfileId = 'singleton',
+  runningProfileId?: string
+): Promise<PlannedSessionCandidate[]> {
   const window = [shiftISODate(date, -1), date, shiftISODate(date, 1)];
+  const resolvedRunningProfileId =
+    runningProfileId ?? (await resolveRunningProfileId(athleteProfileId));
 
   const [plannedEvents, sessionsByScheduledDate] = await Promise.all([
     prisma.calendarEvent.findMany({
       where: {
-        athleteProfileId: 'singleton',
+        athleteProfileId,
         eventType: 'running',
         referenceModel: 'RunningSession',
         status: 'planned',
@@ -487,7 +552,11 @@ export async function findPlannedSessionCandidates(date: string): Promise<Planne
       select: { referenceId: true, date: true },
     }),
     prisma.runningSession.findMany({
-      where: { status: 'planned', scheduledDate: { in: window } },
+      where: {
+        status: 'planned',
+        scheduledDate: { in: window },
+        runningPlan: { runningProfileId: resolvedRunningProfileId },
+      },
       select: { id: true, scheduledDate: true, totalDistanceKm: true },
     }),
   ]);
@@ -504,7 +573,11 @@ export async function findPlannedSessionCandidates(date: string): Promise<Planne
   const movedSessions =
     missingIds.length > 0
       ? await prisma.runningSession.findMany({
-          where: { id: { in: missingIds }, status: 'planned' },
+          where: {
+            id: { in: missingIds },
+            status: 'planned',
+            runningPlan: { runningProfileId: resolvedRunningProfileId },
+          },
           select: { id: true, scheduledDate: true, totalDistanceKm: true },
         })
       : [];
@@ -523,6 +596,7 @@ export async function findPlannedSessionCandidates(date: string): Promise<Planne
  * planned event of the linked session (if any) and deleting every redundant card.
  */
 export async function harmonizeRunningCalendarEvents(params: {
+  athleteProfileId?: string;
   executionId: string;
   sessionId: string | null;
   date: string;
@@ -530,17 +604,17 @@ export async function harmonizeRunningCalendarEvents(params: {
   title?: string;
   caloriesBurned: number | null;
 }): Promise<void> {
-  const { executionId, sessionId, date, title, caloriesBurned } = params;
+  const { athleteProfileId = 'singleton', executionId, sessionId, date, title, caloriesBurned } = params;
 
   const [executionEvents, sessionEvents] = await Promise.all([
     prisma.calendarEvent.findMany({
-      where: { athleteProfileId: 'singleton', referenceId: executionId },
+      where: { athleteProfileId, referenceId: executionId },
       orderBy: { createdAt: 'asc' },
     }),
     sessionId
       ? prisma.calendarEvent.findMany({
           where: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             referenceId: sessionId,
             referenceModel: 'RunningSession',
           },
@@ -565,7 +639,7 @@ export async function harmonizeRunningCalendarEvents(params: {
     await prisma.calendarEvent.update({ where: { id: keep.id }, data });
   } else {
     await prisma.calendarEvent.create({
-      data: { ...data, title: title ?? 'Corrida', athleteProfileId: 'singleton', sortOrder: 1 },
+      data: { ...data, title: title ?? 'Corrida', athleteProfileId, sortOrder: 1 },
     });
   }
 
@@ -583,9 +657,12 @@ export async function harmonizeRunningCalendarEvents(params: {
  * omits both, which caused the app to fall back to the Margaria estimate.
  * Falls back to the summary payload on failure (e.g. rate limit).
  */
-export async function fetchDetailedActivity(summary: StravaActivity): Promise<StravaActivity> {
+export async function fetchDetailedActivity(
+  summary: StravaActivity,
+  athleteProfileId = 'singleton'
+): Promise<StravaActivity> {
   try {
-    return await getActivity(summary.id);
+    return await getActivity(summary.id, athleteProfileId);
   } catch (err) {
     console.warn(`[Strava] Falha ao obter detalhes da atividade ${summary.id}; usando resumo:`, err);
     return summary;
@@ -603,6 +680,7 @@ export interface SyncActivityOutcome {
 export interface SyncActivityOptions {
   /** When true (default), re-sends the consolidated day to the Metabolic Tracker. */
   syncMetabolic?: boolean;
+  athleteProfileId?: string;
 }
 
 /**
@@ -621,26 +699,21 @@ export async function syncActivityRecord(
   options: SyncActivityOptions = {},
   attempt = 0
 ): Promise<SyncActivityOutcome | null> {
-  const { syncMetabolic = true } = options;
+  const { syncMetabolic = true, athleteProfileId = 'singleton' } = options;
 
   if (!isRunActivity(activity)) {
     // Activity changed to a non-run sport on Strava: drop the stale run if we had imported it
-    await removeStravaActivity(activity.id, { syncMetabolic });
+    await removeStravaActivity(activity.id, { syncMetabolic, athleteProfileId });
     return null;
   }
 
-  // Ensure singleton athleteProfile and runningProfile exist
   await prisma.athleteProfile.upsert({
-    where: { id: 'singleton' },
+    where: { id: athleteProfileId },
     update: {},
-    create: { id: 'singleton', sessionDurationMin: 60 },
+    create: { id: athleteProfileId, sessionDurationMin: 60 },
   });
 
-  await prisma.runningProfile.upsert({
-    where: { id: 'singleton' },
-    update: { athleteProfileId: 'singleton' },
-    create: { id: 'singleton', athleteProfileId: 'singleton' },
-  });
+  const runningProfileId = await resolveRunningProfileId(athleteProfileId);
 
   const mapped = mapStravaActivityToExecution(activity);
 
@@ -651,10 +724,16 @@ export async function syncActivityRecord(
   });
 
   if (target) {
+    if (target.runningProfileId !== runningProfileId) {
+      console.warn(
+        `[Strava] Atividade ${mapped.stravaActivityId} pertence a outro runningProfileId; ignorando.`
+      );
+      return null;
+    }
     status = 'updated';
   } else {
     const manualSameDay = await prisma.runningExecution.findMany({
-      where: { runningProfileId: 'singleton', date: mapped.date, stravaActivityId: null },
+      where: { runningProfileId, date: mapped.date, stravaActivityId: null },
       orderBy: { createdAt: 'asc' },
     });
     const duplicate = manualSameDay.find((m) =>
@@ -672,11 +751,11 @@ export async function syncActivityRecord(
   // 2. Session link: keep existing; only match brand-new imports
   let linkedSessionId: string | null = target?.runningSessionId ?? null;
   if (!linkedSessionId && status !== 'updated') {
-    const candidates = await findPlannedSessionCandidates(mapped.date);
+    const candidates = await findPlannedSessionCandidates(mapped.date, athleteProfileId, runningProfileId);
     linkedSessionId = pickBestSessionMatch(mapped.date, mapped.distanceKm, candidates, true);
   } else if (!linkedSessionId && status === 'updated') {
     // Re-sync of an unlinked run: only accept an exact-date planned session (no ±1 day drift)
-    const candidates = await findPlannedSessionCandidates(mapped.date);
+    const candidates = await findPlannedSessionCandidates(mapped.date, athleteProfileId, runningProfileId);
     linkedSessionId = pickBestSessionMatch(mapped.date, mapped.distanceKm, candidates, false);
   }
   const linkedSession = linkedSessionId
@@ -694,7 +773,7 @@ export async function syncActivityRecord(
     finalCalories = target.caloriesBurned;
     caloriesSource = 'strava';
   } else {
-    const athleteWeight = await resolveAthleteWeightKg('singleton', mapped.date);
+    const athleteWeight = await resolveAthleteWeightKg(athleteProfileId, mapped.date);
     finalCalories = calculateRunningCalories({
       athleteWeightKg: athleteWeight,
       distanceKm: mapped.distanceKm,
@@ -738,7 +817,7 @@ export async function syncActivityRecord(
       : await prisma.runningExecution.create({
           data: {
             ...metrics,
-            runningProfileId: 'singleton',
+            runningProfileId,
             notes: activity.description || activity.name || null,
           },
         });
@@ -765,6 +844,7 @@ export async function syncActivityRecord(
     : `${activity.name || 'Corrida Strava'} (${mapped.distanceKm.toFixed(1)} km)`;
 
   await harmonizeRunningCalendarEvents({
+    athleteProfileId,
     executionId: execution.id,
     sessionId: linkedSessionId,
     date: mapped.date,
@@ -779,7 +859,7 @@ export async function syncActivityRecord(
   // 6. Metabolic Tracker receives the consolidated TOTAL of each affected day
   if (syncMetabolic) {
     for (const d of affectedDates) {
-      await syncDayToMetabolicTracker(d, { clearIfEmpty: d !== mapped.date });
+      await syncDayToMetabolicTracker(d, { clearIfEmpty: d !== mapped.date }, athleteProfileId);
     }
   }
 
@@ -797,20 +877,26 @@ export async function removeStravaActivity(
   const { syncMetabolic = true } = options;
   const execution = await prisma.runningExecution.findUnique({
     where: { stravaActivityId: String(activityId) },
+    include: {
+      runningProfile: { select: { athleteProfileId: true } },
+    },
   });
   if (!execution) return { removed: false, date: null };
 
+  const athleteProfileId =
+    options.athleteProfileId || execution.runningProfile?.athleteProfileId || 'singleton';
+
   await prisma.calendarEvent.deleteMany({
-    where: { athleteProfileId: 'singleton', referenceId: execution.id },
+    where: { athleteProfileId, referenceId: execution.id },
   });
   await prisma.runningExecution.delete({ where: { id: execution.id } });
 
   if (execution.runningSessionId) {
-    await restoreSessionIfOrphan(execution.runningSessionId);
+    await restoreSessionIfOrphan(execution.runningSessionId, athleteProfileId);
   }
 
   if (syncMetabolic) {
-    await syncDayToMetabolicTracker(execution.date, { clearIfEmpty: true });
+    await syncDayToMetabolicTracker(execution.date, { clearIfEmpty: true }, athleteProfileId);
   }
 
   return { removed: true, date: execution.date };
@@ -819,7 +905,10 @@ export async function removeStravaActivity(
 /**
  * If a session has no executions left, reverts it to "planned" and guarantees a planned card.
  */
-export async function restoreSessionIfOrphan(sessionId: string): Promise<boolean> {
+export async function restoreSessionIfOrphan(
+  sessionId: string,
+  athleteProfileId = 'singleton'
+): Promise<boolean> {
   const remaining = await prisma.runningExecution.count({ where: { runningSessionId: sessionId } });
   if (remaining > 0) return false;
 
@@ -831,7 +920,7 @@ export async function restoreSessionIfOrphan(sessionId: string): Promise<boolean
   }
 
   const existing = await prisma.calendarEvent.findFirst({
-    where: { athleteProfileId: 'singleton', referenceId: sessionId, referenceModel: 'RunningSession' },
+    where: { athleteProfileId, referenceId: sessionId, referenceModel: 'RunningSession' },
   });
   if (existing) {
     if (existing.status !== 'planned') {
@@ -843,7 +932,7 @@ export async function restoreSessionIfOrphan(sessionId: string): Promise<boolean
   } else {
     await prisma.calendarEvent.create({
       data: {
-        athleteProfileId: 'singleton',
+        athleteProfileId,
         date: session.scheduledDate,
         eventType: 'running',
         referenceId: session.id,

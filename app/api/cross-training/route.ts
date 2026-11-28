@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { Prisma } from '@prisma/client';
 import { calculateCrossTrainingCalories, resolveAthleteWeightKg } from '@/lib/calories';
 import { syncDayToMetabolicTracker } from '@/lib/integrations/metabolic-tracker';
@@ -29,7 +30,8 @@ interface CrossTrainingPayload {
 }
 
 export async function GET(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
@@ -38,7 +40,7 @@ export async function GET(req: NextRequest) {
 
     const activities = await prisma.crossTrainingActivity.findMany({
       where: {
-        athleteProfileId: 'singleton',
+        athleteProfileId: tenant.athleteProfileId,
         date: { gte: dateLimit },
       },
       orderBy: { date: 'desc' },
@@ -55,9 +57,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
     const body: CrossTrainingPayload = await req.json();
@@ -85,21 +89,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Ensure athlete profile singleton exists
-    let athlete = await prisma.athleteProfile.findUnique({
-      where: { id: 'singleton' },
-    });
-    if (!athlete) {
-      athlete = await prisma.athleteProfile.create({
-        data: { id: 'singleton' },
-      });
-    }
-
     const activityLabel = ACTIVITY_LABELS[activityType] || 'Cross-Training';
     const finalTitle = title?.trim() || activityLabel;
 
     // Resolve athlete weight and compute cross-training calories
-    const athleteWeightKg = await resolveAthleteWeightKg(athlete.id, date);
+    const athleteWeightKg = await resolveAthleteWeightKg(athleteProfileId, date);
     const crossCal = calculateCrossTrainingCalories({
       athleteWeightKg,
       durationMinutes: parseInt(String(durationMinutes), 10),
@@ -109,36 +103,77 @@ export async function POST(req: NextRequest) {
     const caloriesBurned = crossCal.totalCalories;
 
     const result = await prisma.$transaction(async (tx) => {
-      // 1. Create CrossTrainingActivity
-      const activity = await tx.crossTrainingActivity.create({
-        data: {
-          athleteProfileId: athlete.id,
+      // Absorb an existing planned recurring CrossTrainingActivity of the same type/date if present
+      const plannedMatch = await tx.crossTrainingActivity.findFirst({
+        where: {
+          athleteProfileId,
           date,
           activityType,
-          title: finalTitle,
-          durationMinutes: parseInt(String(durationMinutes), 10),
-          sessionRpe: sessionRpe ? parseFloat(String(sessionRpe)) : null,
-          caloriesBurned,
-          muscleGroups: muscleGroups as unknown as Prisma.InputJsonValue,
-          notes: notes?.trim() || null,
-          status: 'completed',
+          status: 'planned',
         },
+        orderBy: { createdAt: 'asc' },
       });
 
-      // 2. Automatically create matching CalendarEvent
-      const calendarEvent = await tx.calendarEvent.create({
-        data: {
-          athleteProfileId: athlete.id,
-          date,
-          eventType: activityType,
-          status: 'completed',
-          referenceModel: 'CrossTrainingActivity',
-          referenceId: activity.id,
-          title: finalTitle,
-          caloriesBurned,
-          sortOrder: 1,
-        },
-      });
+      const activity = plannedMatch
+        ? await tx.crossTrainingActivity.update({
+            where: { id: plannedMatch.id },
+            data: {
+              title: title?.trim() || plannedMatch.title || activityLabel,
+              durationMinutes: parseInt(String(durationMinutes), 10),
+              sessionRpe: sessionRpe ? parseFloat(String(sessionRpe)) : null,
+              caloriesBurned,
+              muscleGroups: muscleGroups as unknown as Prisma.InputJsonValue,
+              notes: notes?.trim() || null,
+              status: 'completed',
+            },
+          })
+        : await tx.crossTrainingActivity.create({
+            data: {
+              athleteProfileId,
+              date,
+              activityType,
+              title: finalTitle,
+              durationMinutes: parseInt(String(durationMinutes), 10),
+              sessionRpe: sessionRpe ? parseFloat(String(sessionRpe)) : null,
+              caloriesBurned,
+              muscleGroups: muscleGroups as unknown as Prisma.InputJsonValue,
+              notes: notes?.trim() || null,
+              status: 'completed',
+            },
+          });
+
+      const existingCalendarEvent = plannedMatch
+        ? await tx.calendarEvent.findFirst({
+            where: {
+              athleteProfileId,
+              referenceModel: 'CrossTrainingActivity',
+              referenceId: plannedMatch.id,
+            },
+          })
+        : null;
+
+      const calendarEvent = existingCalendarEvent
+        ? await tx.calendarEvent.update({
+            where: { id: existingCalendarEvent.id },
+            data: {
+              status: 'completed',
+              title: activity.title || finalTitle,
+              caloriesBurned,
+            },
+          })
+        : await tx.calendarEvent.create({
+            data: {
+              athleteProfileId,
+              date,
+              eventType: activityType,
+              status: 'completed',
+              referenceModel: 'CrossTrainingActivity',
+              referenceId: activity.id,
+              title: activity.title || finalTitle,
+              caloriesBurned,
+              sortOrder: 1,
+            },
+          });
 
       return { activity, calendarEvent };
     });
@@ -146,7 +181,7 @@ export async function POST(req: NextRequest) {
     // Dynamically rebalance target week strength workouts around newly logged cross-training
     let rebalanceSummary = null;
     try {
-      rebalanceSummary = await rebalanceWeekSchedule(athlete.id, date);
+      rebalanceSummary = await rebalanceWeekSchedule(athleteProfileId, date);
     } catch (rebalanceErr) {
       console.warn('[Cross-Training POST] Falha ao rebalancear agenda da semana:', rebalanceErr);
     }
@@ -154,7 +189,7 @@ export async function POST(req: NextRequest) {
     // Sincroniza o dia consolidado com o Meu Rastreador Metabólico via after()
     after(async () => {
       try {
-        await syncDayToMetabolicTracker(date);
+        await syncDayToMetabolicTracker(date, {}, athleteProfileId);
       } catch (err) {
         console.warn('[MetabolicSync] Falha no sync Cross-Training com Rastreador:', err);
       }

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { calculateRunningCalories, resolveAthleteWeightKg } from '@/lib/calories';
 import { syncDayToMetabolicTracker } from '@/lib/integrations/metabolic-tracker';
 import { todayISO } from '@/lib/dates';
@@ -8,7 +9,8 @@ import { todayISO } from '@/lib/dates';
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
@@ -17,7 +19,7 @@ export async function GET(req: NextRequest) {
     const limit = Math.min(100, Math.max(1, parseInt(searchParams.get('limit') ?? '30', 10)));
 
     const executions = await prisma.runningExecution.findMany({
-      where: { runningProfileId: 'singleton' },
+      where: { runningProfileId: tenant.runningProfileId },
       orderBy: { date: 'desc' },
       take: limit,
       include: {
@@ -44,9 +46,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   try {
     const body = await req.json();
@@ -77,20 +81,8 @@ export async function POST(req: NextRequest) {
         ? Number(body.avgPaceSec)
         : Math.round(durationSeconds / distanceKm);
 
-    // Ensure athlete and running profiles exist
-    await prisma.athleteProfile.upsert({
-      where: { id: 'singleton' },
-      update: {},
-      create: { id: 'singleton', sessionDurationMin: 60 },
-    });
-    await prisma.runningProfile.upsert({
-      where: { id: 'singleton' },
-      update: { athleteProfileId: 'singleton' },
-      create: { id: 'singleton', athleteProfileId: 'singleton' },
-    });
-
     // Resolve athlete weight and compute running calories
-    const athleteWeightKg = await resolveAthleteWeightKg('singleton', date);
+    const athleteWeightKg = await resolveAthleteWeightKg(athleteProfileId, date);
     const runCal = calculateRunningCalories({
       athleteWeightKg,
       distanceKm,
@@ -101,17 +93,21 @@ export async function POST(req: NextRequest) {
     const caloriesBurned = runCal.totalCalories;
 
     const executionResult = await prisma.$transaction(async (tx) => {
-      // 1. Identify matching planned session
+      // 1. Identify matching planned session belonging to this athlete
       let matchedSession = null;
       if (runningSessionId) {
-        matchedSession = await tx.runningSession.findUnique({
-          where: { id: runningSessionId },
+        matchedSession = await tx.runningSession.findFirst({
+          where: {
+            id: runningSessionId,
+            runningPlan: { runningProfileId },
+          },
         });
       } else {
         matchedSession = await tx.runningSession.findFirst({
           where: {
             scheduledDate: date,
             status: 'planned',
+            runningPlan: { runningProfileId },
           },
           orderBy: { createdAt: 'desc' },
         });
@@ -120,7 +116,7 @@ export async function POST(req: NextRequest) {
       // 2. Create RunningExecution record
       const execution = await tx.runningExecution.create({
         data: {
-          runningProfileId: 'singleton',
+          runningProfileId,
           runningSessionId: matchedSession?.id ?? null,
           date,
           source: 'manual',
@@ -145,6 +141,7 @@ export async function POST(req: NextRequest) {
 
         const existingEvent = await tx.calendarEvent.findFirst({
           where: {
+            athleteProfileId,
             referenceId: matchedSession.id,
             referenceModel: 'RunningSession',
           },
@@ -164,7 +161,7 @@ export async function POST(req: NextRequest) {
         } else {
           await tx.calendarEvent.create({
             data: {
-              athleteProfileId: 'singleton',
+              athleteProfileId,
               date,
               eventType: 'running',
               referenceId: execution.id,
@@ -181,7 +178,7 @@ export async function POST(req: NextRequest) {
         // Create new completed CalendarEvent for unplanned execution
         await tx.calendarEvent.create({
           data: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             date,
             eventType: 'running',
             referenceId: execution.id,
@@ -202,7 +199,7 @@ export async function POST(req: NextRequest) {
     if (executionResult) {
       after(async () => {
         try {
-          await syncDayToMetabolicTracker(date);
+          await syncDayToMetabolicTracker(date, {}, athleteProfileId);
         } catch (err) {
           console.warn('[MetabolicSync] Falha no sync consolidado de corrida:', err);
         }

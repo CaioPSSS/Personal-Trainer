@@ -18,6 +18,8 @@ export interface RunningCalorieInput {
 
 export interface RunningCalorieResult {
   totalCalories: number;
+  netCalories: number;
+  restingCalories: number;
   flatCalories: number;
   elevationCalories: number;
   costPerKm: number;
@@ -31,6 +33,8 @@ export function calculateRunningCalories(input: RunningCalorieInput): RunningCal
   if (distanceKm <= 0) {
     return {
       totalCalories: 0,
+      netCalories: 0,
+      restingCalories: 0,
       flatCalories: 0,
       elevationCalories: 0,
       costPerKm: 0,
@@ -45,10 +49,18 @@ export function calculateRunningCalories(input: RunningCalorieInput): RunningCal
   const elevationCalories = weight * elevationGainM * 0.0045;
 
   const totalCalories = Math.round(flatCalories + elevationCalories);
+  const activeMinutes =
+    input.durationSeconds && input.durationSeconds > 0
+      ? input.durationSeconds / 60.0
+      : distanceKm * 6.0;
+  const restingCalories = Math.round(((1.0 * 3.5 * weight) / 200.0) * activeMinutes);
+  const netCalories = Math.max(Math.round(flatCalories * 0.85), totalCalories - restingCalories);
   const costPerKm = Number((totalCalories / distanceKm).toFixed(1));
 
   return {
     totalCalories,
+    netCalories,
+    restingCalories,
     flatCalories: Math.round(flatCalories),
     elevationCalories: Math.round(elevationCalories),
     costPerKm,

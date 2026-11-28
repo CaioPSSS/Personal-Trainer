@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { isAuthorized } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { generateStructuredOutput } from '@/lib/ai/openrouter';
 import { wrapUntrustedData } from '@/lib/ai/prompts';
 import {
@@ -32,8 +33,9 @@ const wodParseSchema = {
 } as const;
 
 export async function POST(request: NextRequest) {
-  if (!isAuthorized(request)) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
+    return unauthorizedResponse();
   }
 
   try {

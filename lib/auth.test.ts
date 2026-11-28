@@ -4,10 +4,14 @@ import {
   SESSION_COOKIE_NAME,
   createCalendarFeedToken,
   createSessionToken,
+  hashPassword,
   isAuthConfigured,
   isAuthorized,
+  parseSessionToken,
+  resolveCalendarFeedAthleteId,
   verifyCalendarFeedToken,
   verifyLoginPassword,
+  verifyPasswordHash,
   verifySessionToken,
 } from './auth';
 
@@ -132,15 +136,20 @@ test('Auth: validates signed session cookies, rejects tampered/expired tokens, a
     assert.equal(verifyLoginPassword('wrong-pass'), false);
 
     const nowSec = 1_750_000_000;
-    const token = createSessionToken(nowSec);
+    const token = createSessionToken('user_owner_123', nowSec);
+    const parsed = parseSessionToken(token, nowSec + 60);
+    assert.deepEqual(parsed, { valid: true, userId: 'user_owner_123' });
     assert.equal(verifySessionToken(token, nowSec + 60), true);
     assert.equal(verifySessionToken(token, nowSec + 60 * 60 * 24 * 31), false);
 
+    // Legacy 4-part tokens are rejected under multi-user v2
+    assert.equal(verifySessionToken(`${nowSec}.${nowSec + 3600}.${'a'.repeat(32)}.${'b'.repeat(64)}`, nowSec), false);
+
     const parts = token.split('.');
-    parts[3] = '0'.repeat(64);
+    parts[5] = '0'.repeat(64);
     assert.equal(verifySessionToken(parts.join('.'), nowSec + 60), false);
 
-    const liveToken = createSessionToken();
+    const liveToken = createSessionToken('user_member_456');
     const validGet = new Request('https://app.example.com/api/analytics', {
       method: 'GET',
       headers: {
@@ -183,11 +192,24 @@ test('Auth: validates signed session cookies, rejects tampered/expired tokens, a
   });
 });
 
-test('Auth: generates and verifies signed calendar ICS feed tokens', () => {
+test('Auth: generates and verifies per-user signed calendar ICS feed tokens', () => {
   withAuthEnv({ APP_PASSWORD: 'my-login-pass' }, () => {
-    const feedToken = createCalendarFeedToken();
-    assert.ok(feedToken && feedToken.length === 64);
-    assert.equal(verifyCalendarFeedToken(feedToken), true);
+    const ownerFeedToken = createCalendarFeedToken('singleton');
+    const memberFeedToken = createCalendarFeedToken('athlete_user_2');
+    assert.ok(ownerFeedToken && ownerFeedToken.startsWith('v2.'));
+    assert.ok(memberFeedToken && memberFeedToken !== ownerFeedToken);
+    assert.equal(verifyCalendarFeedToken(ownerFeedToken), true);
+    assert.equal(resolveCalendarFeedAthleteId(ownerFeedToken), 'singleton');
+    assert.equal(resolveCalendarFeedAthleteId(memberFeedToken), 'athlete_user_2');
     assert.equal(verifyCalendarFeedToken('invalid-token'), false);
+    assert.equal(resolveCalendarFeedAthleteId('invalid-token'), null);
   });
+});
+
+test('Auth: hashes and verifies passwords with scrypt timing-safe equality', async () => {
+  const hash = await hashPassword('StrongPass!2026');
+  assert.ok(hash.startsWith('scrypt$'));
+  assert.equal(await verifyPasswordHash('StrongPass!2026', hash), true);
+  assert.equal(await verifyPasswordHash('WrongPass!2026', hash), false);
+  assert.equal(await verifyPasswordHash('StrongPass!2026', 'invalid-format'), false);
 });

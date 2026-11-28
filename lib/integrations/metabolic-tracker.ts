@@ -1,11 +1,31 @@
 import dns from 'node:dns';
 import net from 'node:net';
 import { prisma } from '@/lib/prisma';
-import { isISODate } from '@/lib/dates';
+import { isISODate, shiftISODate } from '@/lib/dates';
+import { resolveAthleteWeightKg } from '@/lib/calories';
+
+export interface SyncedActivityItem {
+  id: string;
+  kind: 'strength' | 'running' | 'cross';
+  title: string;
+  durationMinutes: number;
+  grossCaloriesBurned: number;
+  netCaloriesBurned: number;
+  caloriesSource?: string | null;
+}
 
 export interface ActivitySyncPayload {
   date: string; // ISO "YYYY-MM-DD"
+  schemaVersion?: 2;
+  syncMode?: 'replace_daily_total';
+  sourceApp?: 'Personal-Trainer';
+  userEmail?: string | null;
+  athleteProfileId?: string;
   caloriesBurned?: number;
+  grossCaloriesBurned?: number;
+  netCaloriesBurned?: number;
+  bmrDeductedCalories?: number;
+  activities?: SyncedActivityItem[];
   trainingType?: 'Musculação' | 'Corrida' | 'Híbrido' | 'Cross-Training' | 'Descanso' | string;
   workoutTitle?: string;
   durationMinutes?: number;
@@ -37,6 +57,8 @@ export interface SyncResult {
 
 export interface MetabolicTrackerClientOptions {
   allowInsecureLocalhostForTest?: boolean;
+  athleteProfileId?: string;
+  userEmail?: string | null;
 }
 
 export const DEFAULT_METABOLIC_URL = 'https://meu-rastreador-metabolico-p7xl.vercel.app';
@@ -294,7 +316,9 @@ export function getCandidateSyncSecrets(): string[] {
 }
 
 export async function getSyncConfig(options: MetabolicTrackerClientOptions = {}) {
+  const athleteProfileId = options.athleteProfileId || 'singleton';
   let url: string | undefined;
+  let userEmail: string | null = options.userEmail ?? null;
   const envUrl = process.env.METABOLIC_TRACKER_URL?.trim();
 
   if (envUrl) {
@@ -304,27 +328,31 @@ export async function getSyncConfig(options: MetabolicTrackerClientOptions = {})
     }
   }
 
-  if (!url) {
-    try {
-      const profile = await prisma.athleteProfile.findUnique({
-        where: { id: 'singleton' },
-        select: { metabolicTrackerUrl: true },
-      });
-      if (profile?.metabolicTrackerUrl) {
-        const dbCheck = validateMetabolicTrackerUrl(profile.metabolicTrackerUrl, options);
-        if (dbCheck.valid) {
-          url = dbCheck.normalizedUrl;
-        }
-      }
-    } catch {
-      // ignore
+  try {
+    const profile = await prisma.athleteProfile.findUnique({
+      where: { id: athleteProfileId },
+      select: {
+        metabolicTrackerUrl: true,
+        user: { select: { email: true } },
+      },
+    });
+    if (!userEmail && profile?.user?.email) {
+      userEmail = profile.user.email;
     }
+    if (!url && profile?.metabolicTrackerUrl) {
+      const dbCheck = validateMetabolicTrackerUrl(profile.metabolicTrackerUrl, options);
+      if (dbCheck.valid) {
+        url = dbCheck.normalizedUrl;
+      }
+    }
+  } catch {
+    // ignore (e.g., unit tests without DB)
   }
 
   url = url || DEFAULT_METABOLIC_URL;
   const secrets = getCandidateSyncSecrets();
   const secret = secrets[0] ?? null;
-  return { url, secret, secrets };
+  return { url, secret, secrets, userEmail, athleteProfileId };
 }
 
 /**
@@ -336,8 +364,8 @@ export async function fetchFromMetabolicTracker(
   init: RequestInit = {},
   timeoutMs = 4000,
   options: MetabolicTrackerClientOptions = {}
-): Promise<{ response: Response; url: string }> {
-  const { url, secrets } = await getSyncConfig(options);
+): Promise<{ response: Response; url: string; userEmail: string | null }> {
+  const { url, secrets, userEmail } = await getSyncConfig(options);
   const safeUrl = await assertSafeMetabolicUrl(url, options);
 
   if (secrets.length === 0) {
@@ -357,6 +385,10 @@ export async function fetchFromMetabolicTracker(
       const headers = new Headers(init.headers);
       headers.set('Authorization', `Bearer ${token}`);
       headers.set('x-source-app', 'Personal-Trainer');
+      headers.set('x-sync-schema-version', '2');
+      if (userEmail) {
+        headers.set('x-user-email', userEmail);
+      }
 
       const response = await fetch(`${safeUrl}${normalizedPath}`, {
         ...init,
@@ -369,14 +401,14 @@ export async function fetchFromMetabolicTracker(
 
       // Se autenticou (ou deu outro status que não seja 401), retorna imediatamente
       if (response.status !== 401) {
-        return { response, url: safeUrl };
+        return { response, url: safeUrl, userEmail };
       }
     } finally {
       clearTimeout(timeoutId);
     }
   }
 
-  return { response: lastResponse!, url: safeUrl };
+  return { response: lastResponse!, url: safeUrl, userEmail };
 }
 
 /**
@@ -387,7 +419,18 @@ export async function syncActivityToMetabolicTracker(
   payload: ActivitySyncPayload,
   options: MetabolicTrackerClientOptions = {}
 ): Promise<SyncResult> {
+  const athleteProfileId = options.athleteProfileId || payload.athleteProfileId || 'singleton';
   try {
+    const { userEmail } = await getSyncConfig({ ...options, athleteProfileId });
+    const enrichedPayload: ActivitySyncPayload = {
+      schemaVersion: 2,
+      syncMode: 'replace_daily_total',
+      sourceApp: 'Personal-Trainer',
+      athleteProfileId,
+      ...(userEmail || payload.userEmail ? { userEmail: payload.userEmail ?? userEmail } : {}),
+      ...payload,
+    };
+
     const { response } = await fetchFromMetabolicTracker(
       '/api/integrations/trainer/activity',
       {
@@ -395,10 +438,10 @@ export async function syncActivityToMetabolicTracker(
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(enrichedPayload),
       },
       4000,
-      options
+      { ...options, athleteProfileId, userEmail: enrichedPayload.userEmail ?? null }
     );
 
     if (!response.ok) {
@@ -415,7 +458,7 @@ export async function syncActivityToMetabolicTracker(
       const n: DailyNutritionData = data.nutrition;
       try {
         await prisma.wellnessDaily.upsert({
-          where: { athleteProfileId_date: { athleteProfileId: 'singleton', date: payload.date } },
+          where: { athleteProfileId_date: { athleteProfileId, date: payload.date } },
           update: {
             caloriesConsumed: n.caloriesConsumed,
             proteinConsumed: n.proteinConsumed,
@@ -427,7 +470,7 @@ export async function syncActivityToMetabolicTracker(
           },
           create: {
             date: payload.date,
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             caloriesConsumed: n.caloriesConsumed,
             proteinConsumed: n.proteinConsumed,
             calorieTarget: n.currentCalorieTarget,
@@ -460,21 +503,24 @@ export async function syncActivityToMetabolicTracker(
 // DAILY AGGREGATE SYNC
 // ============================================
 //
-// O endpoint /api/integrations/trainer/activity do Rastreador faz UPSERT por data e
-// SOBRESCREVE `caloriesBurned` e `trainingType`. Portanto, nunca devemos enviar o gasto de
-// uma única sessão: cada sync precisa carregar o TOTAL consolidado do dia (musculação +
-// corrida + cross-training), senão a última atividade salva apaga as anteriores.
+// O endpoint /api/integrations/trainer/activity do Rastreador faz UPSERT por (userId, date)
+// e SUBSTITUI `caloriesBurned` e `trainingType`. Cada sync carrega o TOTAL consolidado
+// do dia (musculação + corrida + cross-training) + breakdown de atividades e calorias gross/net.
 
 export type DailyActivityKind = 'strength' | 'running' | 'cross';
 
 export interface DailyActivityAggregate {
   date: string;
   caloriesBurned: number;
+  grossCaloriesBurned: number;
+  netCaloriesBurned: number;
+  bmrDeductedCalories: number;
   trainingType: ActivitySyncPayload['trainingType'];
   workoutTitle: string;
   durationMinutes?: number;
   sessionRpe?: number;
   activityCount: number;
+  activities: SyncedActivityItem[];
 }
 
 /**
@@ -490,39 +536,65 @@ export function deriveDailyTrainingType(kinds: Iterable<DailyActivityKind>): str
   return 'Cross-Training';
 }
 
+async function resolveRunningProfileIdForAthlete(athleteProfileId: string): Promise<string | null> {
+  const rp = await prisma.runningProfile.findUnique({
+    where: { athleteProfileId },
+    select: { id: true },
+  });
+  if (rp) return rp.id;
+  if (athleteProfileId === 'singleton') {
+    const legacy = await prisma.runningProfile.findUnique({
+      where: { id: 'singleton' },
+      select: { id: true },
+    });
+    return legacy?.id ?? null;
+  }
+  return null;
+}
+
 /**
  * Builds the consolidated activity summary for a single day from the source-of-truth tables
  * (WorkoutExecution, RunningExecution, CrossTrainingActivity). Returns null if no activity.
  */
 export async function buildDailyActivityAggregate(
-  date: string
+  date: string,
+  athleteProfileId: string = 'singleton'
 ): Promise<DailyActivityAggregate | null> {
-  const [workouts, runs, crossActivities] = await Promise.all([
+  const runningProfileId = await resolveRunningProfileIdForAthlete(athleteProfileId);
+  const [workouts, runs, crossActivities, athleteWeightKg] = await Promise.all([
     prisma.workoutExecution.findMany({
-      where: { athleteProfileId: 'singleton', date, status: 'completed' },
-      select: { caloriesBurned: true, durationMinutes: true, sessionRpe: true },
+      where: { athleteProfileId, date, status: 'completed' },
+      select: { id: true, caloriesBurned: true, durationMinutes: true, sessionRpe: true },
     }),
-    prisma.runningExecution.findMany({
-      where: { runningProfileId: 'singleton', date },
-      select: {
-        caloriesBurned: true,
-        durationSeconds: true,
-        sessionRpe: true,
-        distanceKm: true,
-      },
-    }),
+    runningProfileId
+      ? prisma.runningExecution.findMany({
+          where: { runningProfileId, date },
+          select: {
+            id: true,
+            caloriesBurned: true,
+            caloriesSource: true,
+            durationSeconds: true,
+            sessionRpe: true,
+            distanceKm: true,
+          },
+        })
+      : Promise.resolve([]),
     prisma.crossTrainingActivity.findMany({
-      where: { athleteProfileId: 'singleton', date, status: 'completed' },
-      select: { caloriesBurned: true, durationMinutes: true, sessionRpe: true, title: true },
+      where: { athleteProfileId, date, status: 'completed' },
+      select: { id: true, caloriesBurned: true, durationMinutes: true, sessionRpe: true, title: true },
     }),
+    resolveAthleteWeightKg(athleteProfileId, date),
   ]);
 
   const activityCount = workouts.length + runs.length + crossActivities.length;
   if (activityCount === 0) return null;
 
+  const bmrPerMin = (1.0 * 3.5 * athleteWeightKg) / 200.0;
   const kinds: DailyActivityKind[] = [];
   const titles: string[] = [];
-  let calories = 0;
+  const activities: SyncedActivityItem[] = [];
+  let grossCalories = 0;
+  let netCalories = 0;
   let duration = 0;
   let rpeWeighted = 0;
   let rpeWeight = 0;
@@ -530,49 +602,100 @@ export async function buildDailyActivityAggregate(
   for (const w of workouts) {
     kinds.push('strength');
     titles.push('Musculação');
-    calories += w.caloriesBurned ?? 0;
-    duration += w.durationMinutes ?? 0;
-    if (w.sessionRpe != null && w.durationMinutes) {
-      rpeWeighted += w.sessionRpe * w.durationMinutes;
-      rpeWeight += w.durationMinutes;
+    const gross = Math.max(0, w.caloriesBurned ?? 0);
+    const min = w.durationMinutes ?? 0;
+    const resting = min > 0 ? Math.round(bmrPerMin * min) : 0;
+    const net = Math.max(0, gross - resting);
+    grossCalories += gross;
+    netCalories += net;
+    duration += min;
+    if (w.sessionRpe != null && min > 0) {
+      rpeWeighted += w.sessionRpe * min;
+      rpeWeight += min;
     }
+    activities.push({
+      id: w.id,
+      kind: 'strength',
+      title: 'Musculação',
+      durationMinutes: min,
+      grossCaloriesBurned: Math.round(gross),
+      netCaloriesBurned: Math.round(net),
+      caloriesSource: 'estimated',
+    });
   }
 
   for (const r of runs) {
     kinds.push('running');
-    titles.push(`Corrida ${r.distanceKm.toFixed(1)} km`);
-    calories += r.caloriesBurned ?? 0;
+    const runTitle = `Corrida ${r.distanceKm.toFixed(1)} km`;
+    titles.push(runTitle);
+    const gross = Math.max(0, r.caloriesBurned ?? 0);
     const min = Math.round(r.durationSeconds / 60);
+    const resting = min > 0 ? Math.round(bmrPerMin * min) : 0;
+    const net = Math.max(0, gross - resting);
+    grossCalories += gross;
+    netCalories += net;
     duration += min;
     if (r.sessionRpe != null && min > 0) {
       rpeWeighted += r.sessionRpe * min;
       rpeWeight += min;
     }
+    activities.push({
+      id: r.id,
+      kind: 'running',
+      title: runTitle,
+      durationMinutes: min,
+      grossCaloriesBurned: Math.round(gross),
+      netCaloriesBurned: Math.round(net),
+      caloriesSource: r.caloriesSource,
+    });
   }
 
   for (const c of crossActivities) {
     kinds.push('cross');
-    titles.push(c.title || 'Cross-Training');
-    calories += c.caloriesBurned ?? 0;
-    duration += c.durationMinutes ?? 0;
-    if (c.sessionRpe != null && c.durationMinutes) {
-      rpeWeighted += c.sessionRpe * c.durationMinutes;
-      rpeWeight += c.durationMinutes;
+    const crossTitle = c.title || 'Cross-Training';
+    titles.push(crossTitle);
+    const gross = Math.max(0, c.caloriesBurned ?? 0);
+    const min = c.durationMinutes ?? 0;
+    const resting = min > 0 ? Math.round(bmrPerMin * min) : 0;
+    const net = Math.max(0, gross - resting);
+    grossCalories += gross;
+    netCalories += net;
+    duration += min;
+    if (c.sessionRpe != null && min > 0) {
+      rpeWeighted += c.sessionRpe * min;
+      rpeWeight += min;
     }
+    activities.push({
+      id: c.id,
+      kind: 'cross',
+      title: crossTitle,
+      durationMinutes: min,
+      grossCaloriesBurned: Math.round(gross),
+      netCaloriesBurned: Math.round(net),
+      caloriesSource: 'estimated',
+    });
   }
+
+  const roundedGross = Math.round(grossCalories);
+  const roundedNet = Math.round(netCalories);
 
   return {
     date,
-    caloriesBurned: Math.round(calories),
+    caloriesBurned: roundedGross,
+    grossCaloriesBurned: roundedGross,
+    netCaloriesBurned: roundedNet,
+    bmrDeductedCalories: Math.max(0, roundedGross - roundedNet),
     trainingType: deriveDailyTrainingType(kinds),
     workoutTitle: titles.join(' + '),
     durationMinutes: duration > 0 ? duration : undefined,
     sessionRpe: rpeWeight > 0 ? Number((rpeWeighted / rpeWeight).toFixed(1)) : undefined,
     activityCount,
+    activities,
   };
 }
 
 export interface DaySyncExtras {
+  athleteProfileId?: string;
   sleepHours?: number | null;
   bodyWeightKg?: number | null;
   stressLevel?: number | null;
@@ -589,10 +712,12 @@ export interface DaySyncExtras {
  */
 export async function syncDayToMetabolicTracker(
   date: string,
-  extras: DaySyncExtras = {}
+  extras: DaySyncExtras = {},
+  athleteProfileIdArg?: string
 ): Promise<SyncResult> {
+  const athleteProfileId = athleteProfileIdArg || extras.athleteProfileId || 'singleton';
   try {
-    const aggregate = await buildDailyActivityAggregate(date);
+    const aggregate = await buildDailyActivityAggregate(date, athleteProfileId);
     const recovery = {
       ...(extras.sleepHours != null ? { sleepHours: extras.sleepHours } : {}),
       ...(extras.bodyWeightKg != null ? { bodyWeightKg: extras.bodyWeightKg } : {}),
@@ -601,28 +726,47 @@ export async function syncDayToMetabolicTracker(
 
     if (!aggregate) {
       if (extras.clearIfEmpty) {
-        return await syncActivityToMetabolicTracker({
-          date,
-          caloriesBurned: 0,
-          trainingType: 'Descanso',
-          ...recovery,
-        });
+        return await syncActivityToMetabolicTracker(
+          {
+            date,
+            athleteProfileId,
+            caloriesBurned: 0,
+            grossCaloriesBurned: 0,
+            netCaloriesBurned: 0,
+            bmrDeductedCalories: 0,
+            activities: [],
+            trainingType: 'Descanso',
+            ...recovery,
+          },
+          { athleteProfileId }
+        );
       }
       if (Object.keys(recovery).length > 0) {
-        return await syncActivityToMetabolicTracker({ date, ...recovery });
+        return await syncActivityToMetabolicTracker(
+          { date, athleteProfileId, ...recovery },
+          { athleteProfileId }
+        );
       }
       return { success: true };
     }
 
-    return await syncActivityToMetabolicTracker({
-      date,
-      caloriesBurned: aggregate.caloriesBurned,
-      trainingType: aggregate.trainingType,
-      workoutTitle: aggregate.workoutTitle,
-      durationMinutes: aggregate.durationMinutes,
-      sessionRpe: aggregate.sessionRpe,
-      ...recovery,
-    });
+    return await syncActivityToMetabolicTracker(
+      {
+        date,
+        athleteProfileId,
+        caloriesBurned: aggregate.caloriesBurned,
+        grossCaloriesBurned: aggregate.grossCaloriesBurned,
+        netCaloriesBurned: aggregate.netCaloriesBurned,
+        bmrDeductedCalories: aggregate.bmrDeductedCalories,
+        activities: aggregate.activities,
+        trainingType: aggregate.trainingType,
+        workoutTitle: aggregate.workoutTitle,
+        durationMinutes: aggregate.durationMinutes,
+        sessionRpe: aggregate.sessionRpe,
+        ...recovery,
+      },
+      { athleteProfileId }
+    );
   } catch (err) {
     console.warn(`[MetabolicSync] Falha ao consolidar/sincronizar o dia ${date}:`, err);
     return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -634,11 +778,12 @@ export async function syncDayToMetabolicTracker(
  */
 export async function syncDaysToMetabolicTracker(
   dates: Iterable<string>,
-  extras: Omit<DaySyncExtras, 'sleepHours' | 'bodyWeightKg' | 'stressLevel'> = {}
+  extras: Omit<DaySyncExtras, 'sleepHours' | 'bodyWeightKg' | 'stressLevel'> = {},
+  athleteProfileIdArg?: string
 ): Promise<number> {
   let ok = 0;
   for (const date of Array.from(new Set(dates)).sort()) {
-    const res = await syncDayToMetabolicTracker(date, extras);
+    const res = await syncDayToMetabolicTracker(date, extras, athleteProfileIdArg);
     if (res.success) ok++;
   }
   return ok;
@@ -648,17 +793,21 @@ export async function syncDaysToMetabolicTracker(
  * Consulta os dados de nutrição e recuperação de um dia específico no Rastreador Metabólico.
  */
 export async function fetchDailyNutrition(
-  date: string
+  date: string,
+  athleteProfileId: string = 'singleton'
 ): Promise<DailyNutritionData | null> {
   if (!isISODate(date)) {
     return null;
   }
 
   try {
+    const { userEmail } = await getSyncConfig({ athleteProfileId });
+    const emailQuery = userEmail ? `&userEmail=${encodeURIComponent(userEmail)}` : '';
     const { response } = await fetchFromMetabolicTracker(
-      `/api/integrations/trainer/nutrition?date=${encodeURIComponent(date)}`,
+      `/api/integrations/trainer/nutrition?date=${encodeURIComponent(date)}${emailQuery}`,
       { method: 'GET' },
-      4000
+      4000,
+      { athleteProfileId, userEmail }
     );
 
     if (!response.ok) {
@@ -670,7 +819,7 @@ export async function fetchDailyNutrition(
       const n: DailyNutritionData = data.nutrition;
       // Atualiza cache local com nutrição e métricas de recuperação
       await prisma.wellnessDaily.upsert({
-        where: { athleteProfileId_date: { athleteProfileId: 'singleton', date } },
+        where: { athleteProfileId_date: { athleteProfileId, date } },
         update: {
           caloriesConsumed: n.caloriesConsumed,
           proteinConsumed: n.proteinConsumed,
@@ -682,7 +831,7 @@ export async function fetchDailyNutrition(
         },
         create: {
           date,
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           caloriesConsumed: n.caloriesConsumed,
           proteinConsumed: n.proteinConsumed,
           calorieTarget: n.currentCalorieTarget,
@@ -698,7 +847,7 @@ export async function fetchDailyNutrition(
   } catch {
     // Retorna do cache se o Rastreador estiver offline
     const cached = await prisma.wellnessDaily.findUnique({
-      where: { athleteProfileId_date: { athleteProfileId: 'singleton', date } },
+      where: { athleteProfileId_date: { athleteProfileId, date } },
     });
     if (cached) {
       return {
@@ -718,11 +867,12 @@ export async function fetchDailyNutrition(
 
 /**
  * Reconcilia um período (ex: últimos 14 dias), enviando treinos pendentes
- * e importando dados de nutrição correspondentes.
+ * (e limpando dias sem atividade via clearIfEmpty) e importando dados de nutrição correspondentes.
  */
 export async function reconcileEcosystemRange(
   startDate: string,
-  endDate: string
+  endDate: string,
+  athleteProfileId: string = 'singleton'
 ): Promise<{
   syncedDaysCount: number;
   nutritionDaysImported: number;
@@ -740,26 +890,29 @@ export async function reconcileEcosystemRange(
   let nutritionDaysImported = 0;
   let syncedDaysCount = 0;
 
-  // 1. Descobre todos os dias com atividade no período (fontes de verdade, não o cache do calendário)
-  const [workoutDays, runDays, crossDays, wellnessList] = await Promise.all([
+  const runningProfileId = await resolveRunningProfileIdForAthlete(athleteProfileId);
+  const [workoutDays, runDays, crossDays, wellnessList, syncConfig] = await Promise.all([
     prisma.workoutExecution.findMany({
-      where: { athleteProfileId: 'singleton', date: { gte: startDate, lte: endDate }, status: 'completed' },
+      where: { athleteProfileId, date: { gte: startDate, lte: endDate }, status: 'completed' },
       select: { date: true },
     }),
-    prisma.runningExecution.findMany({
-      where: { runningProfileId: 'singleton', date: { gte: startDate, lte: endDate } },
-      select: { date: true },
-    }),
+    runningProfileId
+      ? prisma.runningExecution.findMany({
+          where: { runningProfileId, date: { gte: startDate, lte: endDate } },
+          select: { date: true },
+        })
+      : Promise.resolve([]),
     prisma.crossTrainingActivity.findMany({
-      where: { athleteProfileId: 'singleton', date: { gte: startDate, lte: endDate }, status: 'completed' },
+      where: { athleteProfileId, date: { gte: startDate, lte: endDate }, status: 'completed' },
       select: { date: true },
     }),
     prisma.wellnessDaily.findMany({
       where: {
-        athleteProfileId: 'singleton',
+        athleteProfileId,
         date: { gte: startDate, lte: endDate },
       },
     }),
+    getSyncConfig({ athleteProfileId }),
   ]);
 
   const wellnessMap = new Map(wellnessList.map((w) => [w.date, w]));
@@ -769,28 +922,45 @@ export async function reconcileEcosystemRange(
     ...crossDays.map((d) => d.date),
   ]);
 
-  // 2. Envia o total consolidado (soma de todas as atividades) de cada dia para o Rastreador
-  for (const date of Array.from(activeDates).sort()) {
+  // 1. Itera todos os dias do intervalo (até 60 dias) para reenviar ativos e limpar dias vazios
+  const allDatesInRange: string[] = [];
+  let cursor = startDate;
+  for (let i = 0; i < 60 && cursor <= endDate; i++) {
+    allDatesInRange.push(cursor);
+    cursor = shiftISODate(cursor, 1);
+  }
+
+  for (const date of allDatesInRange) {
     const w = wellnessMap.get(date);
-    const result = await syncDayToMetabolicTracker(date, {
-      sleepHours: w?.sleepHours,
-      bodyWeightKg: w?.bodyWeightKg,
-      stressLevel: w?.stressLevel,
-    });
+    const hasActivity = activeDates.has(date);
+    const result = await syncDayToMetabolicTracker(
+      date,
+      {
+        clearIfEmpty: true,
+        sleepHours: w?.sleepHours,
+        bodyWeightKg: w?.bodyWeightKg,
+        stressLevel: w?.stressLevel,
+      },
+      athleteProfileId
+    );
 
     if (result.success) {
-      syncedDaysCount++;
+      if (hasActivity) syncedDaysCount++;
     } else if (result.error) {
       errors.push(`${date}: ${result.error}`);
     }
   }
 
-  // 3. Pede ao Rastreador o bloco de nutrição do intervalo
+  // 2. Pede ao Rastreador o bloco de nutrição do intervalo
   try {
+    const emailQuery = syncConfig.userEmail
+      ? `&userEmail=${encodeURIComponent(syncConfig.userEmail)}`
+      : '';
     const { response: res } = await fetchFromMetabolicTracker(
-      `/api/integrations/trainer/nutrition?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}`,
+      `/api/integrations/trainer/nutrition?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}${emailQuery}`,
       { method: 'GET' },
-      5000
+      5000,
+      { athleteProfileId, userEmail: syncConfig.userEmail }
     );
 
     if (res.ok) {
@@ -798,7 +968,7 @@ export async function reconcileEcosystemRange(
       if (Array.isArray(data.items)) {
         for (const item of data.items as DailyNutritionData[]) {
           await prisma.wellnessDaily.upsert({
-            where: { athleteProfileId_date: { athleteProfileId: 'singleton', date: item.date } },
+            where: { athleteProfileId_date: { athleteProfileId, date: item.date } },
             update: {
               caloriesConsumed: item.caloriesConsumed,
               proteinConsumed: item.proteinConsumed,
@@ -810,7 +980,7 @@ export async function reconcileEcosystemRange(
             },
             create: {
               date: item.date,
-              athleteProfileId: 'singleton',
+              athleteProfileId,
               caloriesConsumed: item.caloriesConsumed,
               proteinConsumed: item.proteinConsumed,
               calorieTarget: item.currentCalorieTarget,

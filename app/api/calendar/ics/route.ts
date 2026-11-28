@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse, verifyCalendarFeedToken } from '@/lib/auth';
+import { resolveCalendarFeedAthleteId, unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { shiftISODate, todayISO } from '@/lib/dates';
 import { generateICalendarFeed, ICalEventInput } from '@/lib/analytics/wod-parser';
 import { formatPacePerKm } from '@/lib/running/vdot-predictor';
@@ -10,7 +11,11 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
   const token = request.nextUrl.searchParams.get('token');
-  if (!isAuthorized(request) && !verifyCalendarFeedToken(token)) {
+  const tokenAthleteId = resolveCalendarFeedAthleteId(token);
+  const tenant = tokenAthleteId ? null : await resolveRequestTenant(request);
+
+  const athleteProfileId = tokenAthleteId ?? tenant?.athleteProfileId ?? null;
+  if (!athleteProfileId) {
     return unauthorizedResponse();
   }
 
@@ -18,16 +23,28 @@ export async function GET(request: NextRequest) {
     const startRange = shiftISODate(todayISO(), -30);
     const endRange = shiftISODate(todayISO(), 60);
 
+    const runningProfile =
+      (await prisma.runningProfile.findUnique({
+        where: { athleteProfileId },
+        select: { id: true },
+      })) ??
+      (athleteProfileId === 'singleton'
+        ? await prisma.runningProfile.findUnique({
+            where: { id: 'singleton' },
+            select: { id: true },
+          })
+        : null);
+
     const [calendarEvents, activeMesocycle, activeRunningPlan, crossActivities] = await Promise.all([
       prisma.calendarEvent.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: { gte: startRange, lte: endRange },
         },
         orderBy: [{ date: 'asc' }, { sortOrder: 'asc' }],
       }),
       prisma.mesocyclePlan.findFirst({
-        where: { athleteProfileId: 'singleton', status: 'active' },
+        where: { athleteProfileId, status: 'active' },
         include: {
           workoutDays: {
             include: {
@@ -38,15 +55,17 @@ export async function GET(request: NextRequest) {
           },
         },
       }),
-      prisma.runningPlan.findFirst({
-        where: { runningProfileId: 'singleton', status: 'active' },
-        include: {
-          sessions: true,
-        },
-      }),
+      runningProfile
+        ? prisma.runningPlan.findFirst({
+            where: { runningProfileId: runningProfile.id, status: 'active' },
+            include: {
+              sessions: true,
+            },
+          })
+        : Promise.resolve(null),
       prisma.crossTrainingActivity.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: { gte: startRange, lte: endRange },
         },
       }),

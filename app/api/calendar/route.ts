@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { Prisma } from '@prisma/client';
 import { syncPlannedCalendarEvents } from '@/lib/scheduling/strength-scheduler';
 import { syncPlannedCrossTraining } from '@/lib/scheduling/cross-training-scheduler';
@@ -13,28 +14,30 @@ const CALENDAR_SYNC_TTL_MS = 15_000;
 const lastSyncByAthlete = new Map<string, number>();
 
 export async function GET(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
     const { searchParams } = new URL(req.url);
     const forceSync = searchParams.get('forceSync') === '1';
     const nowMs = Date.now();
-    const lastSyncMs = lastSyncByAthlete.get('singleton') ?? 0;
+    const lastSyncMs = lastSyncByAthlete.get(athleteProfileId) ?? 0;
 
     if (forceSync || nowMs - lastSyncMs >= CALENDAR_SYNC_TTL_MS) {
-      lastSyncByAthlete.set('singleton', nowMs);
+      lastSyncByAthlete.set(athleteProfileId, nowMs);
       await Promise.allSettled([
-        syncPlannedCalendarEvents('singleton'),
-        syncPlannedCrossTraining('singleton'),
+        syncPlannedCalendarEvents(athleteProfileId),
+        syncPlannedCrossTraining(athleteProfileId),
       ]);
     }
     const startDate = searchParams.get('startDate');
     const endDate = searchParams.get('endDate');
 
     const where: Prisma.CalendarEventWhereInput = {
-      athleteProfileId: 'singleton',
+      athleteProfileId,
     };
 
     if (startDate && endDate) {
@@ -49,7 +52,7 @@ export async function GET(req: NextRequest) {
     }
 
     const wellnessWhere: Prisma.WellnessDailyWhereInput = {
-      athleteProfileId: 'singleton',
+      athleteProfileId,
     };
 
     if (startDate && endDate) {
@@ -95,9 +98,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
     const body = await req.json();
@@ -135,20 +140,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Ensure athlete profile singleton exists
-    let athlete = await prisma.athleteProfile.findUnique({
-      where: { id: 'singleton' },
-    });
-
-    if (!athlete) {
-      athlete = await prisma.athleteProfile.create({
-        data: { id: 'singleton' },
-      });
-    }
-
     const newEvent = await prisma.calendarEvent.create({
       data: {
-        athleteProfileId: athlete.id,
+        athleteProfileId,
         date,
         eventType,
         title,
@@ -160,7 +154,7 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    lastSyncByAthlete.delete(athlete.id);
+    lastSyncByAthlete.delete(athleteProfileId);
     return NextResponse.json({ event: newEvent }, { status: 201 });
   } catch (error) {
     console.error('Erro ao criar evento do calendário:', error);
@@ -172,9 +166,11 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   try {
     const body = await req.json();
@@ -198,27 +194,31 @@ export async function PATCH(req: NextRequest) {
     }
 
     let existing = eventId
-      ? await prisma.calendarEvent.findUnique({
-          where: { id: eventId },
+      ? await prisma.calendarEvent.findFirst({
+          where: { id: eventId, athleteProfileId },
         })
       : null;
 
     if (!existing && sessionId) {
       existing = await prisma.calendarEvent.findFirst({
         where: {
+          athleteProfileId,
           referenceId: sessionId,
           referenceModel: 'RunningSession',
         },
       });
 
       if (!existing) {
-        const runSession = await prisma.runningSession.findUnique({
-          where: { id: sessionId },
+        const runSession = await prisma.runningSession.findFirst({
+          where: {
+            id: sessionId,
+            runningPlan: { runningProfileId },
+          },
         });
         if (runSession) {
           existing = await prisma.calendarEvent.create({
             data: {
-              athleteProfileId: 'singleton',
+              athleteProfileId,
               date: targetDate,
               eventType: 'running',
               referenceId: runSession.id,
@@ -300,8 +300,8 @@ export async function PATCH(req: NextRequest) {
     if (existing.status === 'completed' && previousDate !== targetDate) {
       after(async () => {
         try {
-          await syncDayToMetabolicTracker(previousDate, { clearIfEmpty: true });
-          await syncDayToMetabolicTracker(targetDate);
+          await syncDayToMetabolicTracker(previousDate, { clearIfEmpty: true }, athleteProfileId);
+          await syncDayToMetabolicTracker(targetDate, {}, athleteProfileId);
         } catch (err) {
           console.warn('[Calendar PATCH] Falha no sync com Rastreador:', err);
         }

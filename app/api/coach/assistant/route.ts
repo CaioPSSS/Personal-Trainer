@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { Prisma } from '@prisma/client';
 import { todayISO, isISODate, diffISODaysSigned } from '@/lib/dates';
 import {
@@ -68,17 +69,19 @@ function buildAssistantModelCascade(): string[] {
 }
 
 export async function GET(request: NextRequest) {
-  if (!isAuthorized(request)) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
+    return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
     const today = todayISO();
     const [hybridContext, existingTodayFatigueAlert] = await Promise.all([
-      fetchHybridCoachingContext(today),
+      fetchHybridCoachingContext(athleteProfileId, today),
       prisma.assistantAlert.findFirst({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: today,
           alertType: 'fatigue_alert',
         },
@@ -88,7 +91,7 @@ export async function GET(request: NextRequest) {
     if (hybridContext.readinessSummary.score < 55 && !existingTodayFatigueAlert) {
       await prisma.assistantAlert.create({
         data: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: today,
           alertType: 'fatigue_alert',
           severity: 'high',
@@ -105,7 +108,7 @@ export async function GET(request: NextRequest) {
 
     const alerts = await prisma.assistantAlert.findMany({
       where: {
-        athleteProfileId: 'singleton',
+        athleteProfileId,
         isResolved: false,
       },
       orderBy: { createdAt: 'desc' },
@@ -124,9 +127,11 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!isAuthorized(request)) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
+    return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   const assistantCascade = buildAssistantModelCascade();
 
@@ -138,23 +143,14 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'mode and payload are required.' }, { status: 400 });
     }
 
-    await prisma.athleteProfile.upsert({
-      where: { id: 'singleton' },
-      update: {},
-      create: {
-        id: 'singleton',
-        sessionDurationMin: 60,
-      },
-    });
-
     const [athleteProfile, runningProfile, activeMesocycle] = await Promise.all([
-      prisma.athleteProfile.findUnique({ where: { id: 'singleton' } }),
+      prisma.athleteProfile.findUnique({ where: { id: athleteProfileId } }),
       prisma.runningProfile.findUnique({
-        where: { id: 'singleton' },
+        where: { id: runningProfileId },
         select: { injuryHistory: true },
       }),
       prisma.mesocyclePlan.findFirst({
-        where: { athleteProfileId: 'singleton', status: 'active' },
+        where: { athleteProfileId, status: 'active' },
         select: { id: true, objective: true },
         orderBy: { createdAt: 'desc' },
       }),
@@ -187,12 +183,18 @@ export async function POST(request: NextRequest) {
 
       const [prescription, swapHistory] = await Promise.all([
         exercisePrescriptionId
-          ? prisma.exercisePrescription.findUnique({
-              where: { id: exercisePrescriptionId },
+          ? prisma.exercisePrescription.findFirst({
+              where: {
+                id: exercisePrescriptionId,
+                workoutDayTemplate: {
+                  mesocyclePlan: { athleteProfileId },
+                },
+              },
               select: { id: true, exerciseName: true, substitutionHints: true },
             })
           : Promise.resolve(null),
         prisma.exerciseSwapSuggestion.findMany({
+          where: { athleteProfileId },
           orderBy: { createdAt: 'desc' },
           take: 60,
         }),
@@ -315,7 +317,7 @@ export async function POST(request: NextRequest) {
 
       const createdSwap = await prisma.exerciseSwapSuggestion.create({
         data: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           workoutExecutionId: body.workoutExecutionId ?? null,
           exerciseExecutionId: body.exerciseExecutionId ?? null,
           requestedExercise: lookupExerciseName,
@@ -343,6 +345,7 @@ export async function POST(request: NextRequest) {
 
       await prisma.aiRunLog.create({
         data: {
+          athleteProfileId,
           runType: 'assistant_coach',
           mode: 'exercise_swap',
           status: 'success',
@@ -385,7 +388,7 @@ export async function POST(request: NextRequest) {
 
     // Mode: fatigue_alert
     const fatigueDate = typeof payload.date === 'string' && isISODate(payload.date) ? payload.date : todayISO();
-    const hybridContext = await fetchHybridCoachingContext(fatigueDate);
+    const hybridContext = await fetchHybridCoachingContext(athleteProfileId, fatigueDate);
 
     let fatigueOutput: AssistantOutput;
     let fatigueModelUsed = 'readiness_deterministic_fallback';
@@ -486,7 +489,7 @@ export async function POST(request: NextRequest) {
     if (fatigueOutput.alert) {
       alertRecord = await prisma.assistantAlert.create({
         data: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: fatigueDate,
           alertType: fatigueOutput.alert.type || 'fatigue_alert',
           severity: fatigueOutput.alert.severity,
@@ -503,6 +506,7 @@ export async function POST(request: NextRequest) {
 
     await prisma.aiRunLog.create({
       data: {
+        athleteProfileId,
         runType: 'assistant_coach',
         mode: body.mode,
         status: 'success',
@@ -539,6 +543,7 @@ export async function POST(request: NextRequest) {
     try {
       await prisma.aiRunLog.create({
         data: {
+          athleteProfileId,
           runType: 'assistant_coach',
           mode: 'runtime',
           status: 'failed',
@@ -562,9 +567,11 @@ export async function POST(request: NextRequest) {
 }
 
 export async function PATCH(request: NextRequest) {
-  if (!isAuthorized(request)) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
+    return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
     const body = (await request.json()) as ApplySwapRequestBody;
@@ -575,7 +582,7 @@ export async function PATCH(request: NextRequest) {
         return NextResponse.json({ error: 'alertId is required.' }, { status: 400 });
       }
       await prisma.assistantAlert.updateMany({
-        where: { id: alertId, athleteProfileId: 'singleton' },
+        where: { id: alertId, athleteProfileId },
         data: { isResolved: true },
       });
       return NextResponse.json({ success: true, resolvedAlertId: alertId });
@@ -593,7 +600,7 @@ export async function PATCH(request: NextRequest) {
     }
 
     const activeMesocycle = await prisma.mesocyclePlan.findFirst({
-      where: { athleteProfileId: 'singleton', status: 'active' },
+      where: { athleteProfileId, status: 'active' },
       select: {
         id: true,
         objective: true,
@@ -629,11 +636,14 @@ export async function PATCH(request: NextRequest) {
 
     // 1. Find existing ExerciseSwapSuggestion to update selection metadata
     let targetSuggestion = body.swapSuggestionId
-      ? await prisma.exerciseSwapSuggestion.findUnique({ where: { id: body.swapSuggestionId } })
+      ? await prisma.exerciseSwapSuggestion.findFirst({
+          where: { id: body.swapSuggestionId, athleteProfileId },
+        })
       : null;
 
     if (!targetSuggestion) {
       const recentSwaps = await prisma.exerciseSwapSuggestion.findMany({
+        where: { athleteProfileId },
         orderBy: { createdAt: 'desc' },
         take: 40,
       });
@@ -661,7 +671,7 @@ export async function PATCH(request: NextRequest) {
       targetSuggestion = await prisma.exerciseSwapSuggestion.update({
         where: { id: targetSuggestion.id },
         data: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           objective: currentObjective,
           isPermanent: applyScope === 'always' ? true : targetSuggestion.isPermanent,
           suggestions: updatedRecommendations as unknown as Prisma.InputJsonValue,
@@ -671,7 +681,7 @@ export async function PATCH(request: NextRequest) {
     } else {
       targetSuggestion = await prisma.exerciseSwapSuggestion.create({
         data: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           requestedExercise,
           requestedPattern: body.movementPattern ?? null,
           objective: currentObjective,
@@ -694,8 +704,13 @@ export async function PATCH(request: NextRequest) {
     } | null = null;
 
     if (body.exercisePrescriptionId) {
-      const rx = await prisma.exercisePrescription.findUnique({
-        where: { id: body.exercisePrescriptionId },
+      const rx = await prisma.exercisePrescription.findFirst({
+        where: {
+          id: body.exercisePrescriptionId,
+          workoutDayTemplate: {
+            mesocyclePlan: { athleteProfileId },
+          },
+        },
       });
 
       if (rx) {
@@ -773,7 +788,7 @@ export async function PATCH(request: NextRequest) {
     const recentExecutions = await prisma.exerciseExecution.findMany({
       where: {
         workoutExecution: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           status: 'completed',
         },
       },

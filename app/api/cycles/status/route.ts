@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { todayISO } from '@/lib/dates';
 import { parseAvailableDayIndices } from '@/lib/scheduling/strength-scheduler';
 import {
@@ -11,9 +12,11 @@ import {
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
-  if (!isAuthorized(request)) {
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   try {
     const today = todayISO();
@@ -25,7 +28,7 @@ export async function GET(request: NextRequest) {
       activeRunningPlan,
     ] = await Promise.all([
       prisma.athleteProfile.findUnique({
-        where: { id: 'singleton' },
+        where: { id: athleteProfileId },
         select: {
           availableDays: true,
           weeklyWorkoutsTarget: true,
@@ -33,7 +36,7 @@ export async function GET(request: NextRequest) {
       }),
       prisma.mesocyclePlan.findFirst({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           status: 'active',
         },
         orderBy: { createdAt: 'desc' },
@@ -44,7 +47,7 @@ export async function GET(request: NextRequest) {
         },
       }),
       prisma.runningProfile.findUnique({
-        where: { id: 'singleton' },
+        where: { id: runningProfileId },
         select: {
           availableDays: true,
           weeklyRunsTarget: true,
@@ -52,7 +55,7 @@ export async function GET(request: NextRequest) {
       }),
       prisma.runningPlan.findFirst({
         where: {
-          runningProfileId: 'singleton',
+          runningProfileId,
           status: 'active',
         },
         orderBy: { createdAt: 'desc' },
@@ -86,14 +89,14 @@ export async function GET(request: NextRequest) {
       const [completedCount, remainingPlanned, latestStrengthEvent] = await Promise.all([
         prisma.workoutExecution.count({
           where: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             mesocyclePlanId: activeMesocycle.id,
             status: 'completed',
           },
         }),
         prisma.calendarEvent.count({
           where: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             eventType: 'strength',
             status: 'planned',
             date: { gte: today },
@@ -101,7 +104,7 @@ export async function GET(request: NextRequest) {
         }),
         prisma.calendarEvent.findFirst({
           where: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             eventType: 'strength',
             date: activeMesocycle.startDate ? { gte: activeMesocycle.startDate } : undefined,
           },

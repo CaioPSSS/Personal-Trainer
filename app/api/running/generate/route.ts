@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { Prisma } from '@prisma/client';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import {
   DayOfWeek,
   RunningPlanOutput,
@@ -118,14 +119,15 @@ function computeSessionSchedule(
 }
 
 export async function GET(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
   try {
     const activePlan = await prisma.runningPlan.findFirst({
       where: {
-        runningProfileId: 'singleton',
+        runningProfileId: tenant.runningProfileId,
         status: 'active',
       },
       include: {
@@ -156,9 +158,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
+    return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   const modelCascade = resolveModelCascade(
     process.env.RUNNING_COACH_CASCADE,
@@ -166,19 +170,9 @@ export async function POST(req: NextRequest) {
   );
 
   try {
-    // Ensure base athlete profile singleton exists for CalendarEvent relation
-    await prisma.athleteProfile.upsert({
-      where: { id: 'singleton' },
-      update: {},
-      create: {
-        id: 'singleton',
-        sessionDurationMin: 60,
-      },
-    });
-
-    // 1. Query RunningProfile (singleton)
+    // 1. Query RunningProfile
     const runningProfile = await prisma.runningProfile.findUnique({
-      where: { id: 'singleton' },
+      where: { id: runningProfileId },
     });
 
     if (!runningProfile) {
@@ -233,20 +227,20 @@ export async function POST(req: NextRequest) {
     ] = await Promise.all([
       prisma.runningExecution.findMany({
         where: {
-          runningProfileId: 'singleton',
+          runningProfileId,
           date: { gte: sixtyDaysAgoStr },
         },
         orderBy: { date: 'desc' },
         take: 30,
       }),
       prisma.runningBrainEntry.findMany({
-        where: { runningProfileId: 'singleton' },
+        where: { runningProfileId },
         orderBy: { createdAt: 'desc' },
         take: 3,
       }),
       prisma.crossTrainingActivity.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: { gte: thirtyDaysAgoStr },
         },
         orderBy: { date: 'desc' },
@@ -254,7 +248,7 @@ export async function POST(req: NextRequest) {
       }),
       prisma.workoutExecution.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: { gte: thirtyDaysAgoStr },
         },
         orderBy: { date: 'desc' },
@@ -265,7 +259,7 @@ export async function POST(req: NextRequest) {
       }),
       prisma.runningPlan.findFirst({
         where: {
-          runningProfileId: 'singleton',
+          runningProfileId,
           status: 'active',
         },
         include: {
@@ -275,18 +269,18 @@ export async function POST(req: NextRequest) {
         },
       }),
       prisma.athleteProfile.findUnique({
-        where: { id: 'singleton' },
+        where: { id: athleteProfileId },
         select: { recurringCrossTraining: true, bodyWeightKg: true },
       }),
       prisma.wellnessDaily.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: { gte: thirtyDaysAgoStr },
         },
         orderBy: { date: 'desc' },
         take: 28,
       }),
-      fetchHybridCoachingContext(todayStr),
+      fetchHybridCoachingContext(athleteProfileId, todayStr),
     ]);
 
     const wellnessNutritionDigest = buildWellnessNutritionDigest(
@@ -466,7 +460,7 @@ export async function POST(req: NextRequest) {
       const existingPlan = await tx.runningPlan.findUnique({
         where: {
           runningProfileId_month_year: {
-            runningProfileId: 'singleton',
+            runningProfileId,
             month: effectiveMonth,
             year: effectiveYear,
           },
@@ -504,7 +498,7 @@ export async function POST(req: NextRequest) {
           status: 'planned',
           scheduledDate: { gte: today },
           runningPlan: {
-            runningProfileId: 'singleton',
+            runningProfileId,
             status: 'active',
             NOT: {
               month: effectiveMonth,
@@ -532,7 +526,7 @@ export async function POST(req: NextRequest) {
       // Mark any other active running plans as completed
       await tx.runningPlan.updateMany({
         where: {
-          runningProfileId: 'singleton',
+          runningProfileId,
           status: 'active',
           NOT: {
             month: effectiveMonth,
@@ -546,7 +540,7 @@ export async function POST(req: NextRequest) {
       const plan = await tx.runningPlan.upsert({
         where: {
           runningProfileId_month_year: {
-            runningProfileId: 'singleton',
+            runningProfileId,
             month: effectiveMonth,
             year: effectiveYear,
           },
@@ -561,7 +555,7 @@ export async function POST(req: NextRequest) {
           createdByAiRunId: aiRunLogId,
         },
         create: {
-          runningProfileId: 'singleton',
+          runningProfileId,
           title: output.plan.title,
           month: effectiveMonth,
           year: effectiveYear,
@@ -627,7 +621,7 @@ export async function POST(req: NextRequest) {
 
         await tx.calendarEvent.create({
           data: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             date: scheduledDate,
             eventType: 'running',
             referenceId: createdSession.id,
@@ -644,7 +638,7 @@ export async function POST(req: NextRequest) {
       await tx.runningBrainEntry.upsert({
         where: {
           runningProfileId_month_year: {
-            runningProfileId: 'singleton',
+            runningProfileId,
             month: plan.month,
             year: plan.year,
           },
@@ -656,7 +650,7 @@ export async function POST(req: NextRequest) {
           decayWeight: 1.0,
         },
         create: {
-          runningProfileId: 'singleton',
+          runningProfileId,
           aiRunLogId,
           month: plan.month,
           year: plan.year,
@@ -672,7 +666,7 @@ export async function POST(req: NextRequest) {
     // 8. Harmonize multi-sport calendar across the 4-week horizon by rebalancing strength workouts
     try {
       for (const offset of [0, 7, 14, 21]) {
-        await rebalanceWeekSchedule('singleton', shiftISODate(anchor.anchorMonday, offset));
+        await rebalanceWeekSchedule(athleteProfileId, shiftISODate(anchor.anchorMonday, offset));
       }
     } catch (rebalanceError) {
       console.warn('[Running Generate] Falha ao rebalancear calendário multi-esportes:', rebalanceError);

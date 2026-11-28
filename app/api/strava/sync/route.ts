@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import {
   fetchDetailedActivity,
   getAthleteActivities,
@@ -17,14 +18,21 @@ export const dynamic = 'force-dynamic';
  * Returns Strava integration status and last synchronization date.
  */
 export async function GET(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
-    const integration = await prisma.stravaIntegration.findUnique({
-      where: { id: 'singleton' },
+    let integration = await prisma.stravaIntegration.findUnique({
+      where: { athleteProfileId },
     });
+    if (!integration && athleteProfileId === 'singleton') {
+      integration = await prisma.stravaIntegration.findUnique({
+        where: { id: 'singleton' },
+      });
+    }
 
     return NextResponse.json({
       connected: !!integration?.accessToken,
@@ -49,18 +57,25 @@ export async function GET(req: NextRequest) {
  * and pushes consolidated daily totals to Meu Rastreador Metabólico.
  */
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   try {
     const body = await req.json().catch(() => ({}));
     const fullResync = Boolean(body?.fullResync);
     const customDays = body?.days ? Number(body.days) : undefined;
 
-    const integration = await prisma.stravaIntegration.findUnique({
-      where: { id: 'singleton' },
+    let integration = await prisma.stravaIntegration.findUnique({
+      where: { athleteProfileId },
     });
+    if (!integration && athleteProfileId === 'singleton') {
+      integration = await prisma.stravaIntegration.findUnique({
+        where: { id: 'singleton' },
+      });
+    }
 
     if (!integration?.accessToken) {
       return NextResponse.json(
@@ -101,7 +116,7 @@ export async function POST(req: NextRequest) {
 
     let activities;
     try {
-      activities = await getAthleteActivities(afterTimestamp, undefined, 100);
+      activities = await getAthleteActivities(afterTimestamp, undefined, 100, athleteProfileId);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       if (
@@ -132,8 +147,8 @@ export async function POST(req: NextRequest) {
     // Process each running activity
     for (const act of runActivities) {
       // Fetch detailed activity to obtain real calories and splits (omitted from the summary endpoint)
-      const detailed = await fetchDetailedActivity(act);
-      const outcome = await syncActivityRecord(detailed, { syncMetabolic: false });
+      const detailed = await fetchDetailedActivity(act, athleteProfileId);
+      const outcome = await syncActivityRecord(detailed, { syncMetabolic: false, athleteProfileId });
       if (outcome) {
         if (outcome.status === 'created') createdCount++;
         else if (outcome.status === 'updated') updatedCount++;
@@ -157,19 +172,19 @@ export async function POST(req: NextRequest) {
     }
 
     // Run self-healing deduplication and calendar card harmonization
-    const repairReport = await repairRunningRecords(60);
+    const repairReport = await repairRunningRecords(60, athleteProfileId, runningProfileId);
     for (const d of repairReport.affectedDates) {
       affectedDates.add(d);
     }
 
     // Consolidated daily sync to Meu Rastreador Metabólico (sends sum of all sports per date)
     if (affectedDates.size > 0) {
-      await syncDaysToMetabolicTracker(affectedDates, { clearIfEmpty: true });
+      await syncDaysToMetabolicTracker(affectedDates, { clearIfEmpty: true }, athleteProfileId);
     }
 
     const now = new Date();
     await prisma.stravaIntegration.update({
-      where: { id: 'singleton' },
+      where: { id: integration.id },
       data: { lastSyncAt: now },
     });
 

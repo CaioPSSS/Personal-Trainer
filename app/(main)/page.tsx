@@ -1,9 +1,11 @@
 import { prisma } from '@/lib/prisma';
 import ExecutiveDashboard from '@/app/components/ExecutiveDashboard';
 import { AthleteProfile, MesocyclePlan } from '@prisma/client';
+import { redirect } from 'next/navigation';
 
 import { createCalendarFeedToken } from '@/lib/auth';
 import { calculateCurrentWeek, formatDateLongPTBR } from '@/lib/dateUtils';
+import { resolveServerComponentTenant } from '@/lib/user-context';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,11 +14,16 @@ type ProfileWithMesocycles = AthleteProfile & {
 };
 
 export default async function HomePage() {
+  const tenant = await resolveServerComponentTenant();
+  if (!tenant) {
+    redirect('/login');
+  }
+
   let athleteProfile: ProfileWithMesocycles | null = null;
 
   try {
     athleteProfile = await prisma.athleteProfile.findUnique({
-      where: { id: 'singleton' },
+      where: { id: tenant.athleteProfileId },
       include: {
         mesocycles: {
           where: { status: 'active' },
@@ -33,7 +40,7 @@ export default async function HomePage() {
     activeMesocycle?.durationWeeks || 4
   );
   const currentDateFormatted = formatDateLongPTBR();
-  const calendarFeedToken = createCalendarFeedToken();
+  const calendarFeedToken = createCalendarFeedToken(tenant.athleteProfileId);
 
   return (
     <ExecutiveDashboard

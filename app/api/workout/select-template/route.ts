@@ -1,12 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { applyWorkoutTemplateSelectionAndRebalance } from '@/lib/scheduling/strength-scheduler';
 import { todayISO } from '@/lib/dates';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
@@ -29,7 +31,7 @@ export async function POST(req: NextRequest) {
     }
 
     const result = await applyWorkoutTemplateSelectionAndRebalance({
-      athleteProfileId: 'singleton',
+      athleteProfileId: tenant.athleteProfileId,
       date,
       templateId,
     });

@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { Prisma } from '@prisma/client';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { isISODate, shiftISODate, todayISO } from '@/lib/dates';
 import { validateMetabolicTrackerUrl } from '@/lib/integrations/metabolic-tracker';
 import { rebalanceWeekSchedule } from '@/lib/scheduling/strength-scheduler';
@@ -41,18 +42,21 @@ function parseOptionalBoundedNumber(
 }
 
 export async function GET(request: NextRequest) {
-  if (!isAuthorized(request)) {
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
-  const profile = await prisma.athleteProfile.findUnique({ where: { id: 'singleton' } });
+  const profile = await prisma.athleteProfile.findUnique({ where: { id: tenant.athleteProfileId } });
   return NextResponse.json(profile);
 }
 
 export async function POST(request: NextRequest) {
-  if (!isAuthorized(request)) {
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
     const body = await request.json();
@@ -117,7 +121,7 @@ export async function POST(request: NextRequest) {
 
     // 1. Upsert AthleteProfile for hypertrophy coaching
     const athleteProfile = await prisma.athleteProfile.upsert({
-      where: { id: 'singleton' },
+      where: { id: athleteProfileId },
       update: {
         displayName: displayName !== undefined ? displayName : undefined,
         trainingAgeYears: parsedTrainingAge.provided ? parsedTrainingAge.value : undefined,
@@ -140,7 +144,7 @@ export async function POST(request: NextRequest) {
         metabolicTrackerUrl: normalizedMetabolicUrl,
       },
       create: {
-        id: 'singleton',
+        id: athleteProfileId,
         displayName: displayName || null,
         trainingAgeYears: parsedTrainingAge.value ?? null,
         sessionDurationMin: parsedSessionDuration.value ?? 60,
@@ -165,7 +169,7 @@ export async function POST(request: NextRequest) {
         const today = todayISO();
         const weeklyResults = [];
         for (const offset of [0, 7, 14, 21]) {
-          weeklyResults.push(await rebalanceWeekSchedule('singleton', shiftISODate(today, offset)));
+          weeklyResults.push(await rebalanceWeekSchedule(athleteProfileId, shiftISODate(today, offset)));
         }
         rebalanceSummary = {
           ...weeklyResults[0],

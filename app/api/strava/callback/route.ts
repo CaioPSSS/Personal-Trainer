@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { isAuthorized, safeEqual, unauthorizedResponse } from '@/lib/auth';
+import { safeEqual, unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { exchangeToken } from '@/lib/strava/client';
 
 export const dynamic = 'force-dynamic';
@@ -21,7 +22,8 @@ function redirectWithClearedState(url: string) {
 }
 
 export async function GET(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
@@ -45,7 +47,7 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    await exchangeToken(code);
+    await exchangeToken(code, tenant.athleteProfileId);
     return redirectWithClearedState(`${origin}/running?strava_connected=true`);
   } catch (err) {
     console.error('[Strava Callback] Falha na troca de token Strava:', err);

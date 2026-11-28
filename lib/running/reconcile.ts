@@ -24,7 +24,11 @@ export interface RunningRepairReport {
  *
  * @param lookbackDays - how far back to inspect (default 120 days)
  */
-export async function repairRunningRecords(lookbackDays = 120): Promise<RunningRepairReport> {
+export async function repairRunningRecords(
+  lookbackDays = 120,
+  athleteProfileId = 'singleton',
+  runningProfileIdArg?: string
+): Promise<RunningRepairReport> {
   const since = shiftISODate(todayISO(), -lookbackDays);
   const affected = new Set<string>();
   const report: RunningRepairReport = {
@@ -37,10 +41,22 @@ export async function repairRunningRecords(lookbackDays = 120): Promise<RunningR
     affectedDates: [],
   };
 
+  let runningProfileId = runningProfileIdArg;
+  if (!runningProfileId) {
+    const rp = await prisma.runningProfile.findUnique({
+      where: { athleteProfileId },
+      select: { id: true },
+    });
+    runningProfileId = rp?.id ?? (athleteProfileId === 'singleton' ? 'singleton' : undefined);
+  }
+  if (!runningProfileId) {
+    return report;
+  }
+
   // 1. Calendar is the source of truth for WHEN a planned session happens (drag-and-drop)
   const plannedSessionCards = await prisma.calendarEvent.findMany({
     where: {
-      athleteProfileId: 'singleton',
+      athleteProfileId,
       eventType: 'running',
       referenceModel: 'RunningSession',
       status: 'planned',
@@ -74,7 +90,7 @@ export async function repairRunningRecords(lookbackDays = 120): Promise<RunningR
 
   // 2. Merge manual runs that duplicate a Strava run (same day, similar distance)
   const recentRuns = await prisma.runningExecution.findMany({
-    where: { runningProfileId: 'singleton', date: { gte: since } },
+    where: { runningProfileId, date: { gte: since } },
     orderBy: { createdAt: 'asc' },
   });
   const stravaRuns = recentRuns.filter((r) => r.stravaActivityId);
@@ -96,7 +112,7 @@ export async function repairRunningRecords(lookbackDays = 120): Promise<RunningR
           },
         });
         await tx.calendarEvent.deleteMany({
-          where: { athleteProfileId: 'singleton', referenceId: manual.id },
+          where: { athleteProfileId, referenceId: manual.id },
         });
         await tx.runningExecution.delete({ where: { id: manual.id } });
       });
@@ -109,11 +125,15 @@ export async function repairRunningRecords(lookbackDays = 120): Promise<RunningR
 
   // 3. Sessions flagged "completed" without any execution (left behind by stolen links)
   const completedSessions = await prisma.runningSession.findMany({
-    where: { status: 'completed', scheduledDate: { gte: since } },
+    where: {
+      status: 'completed',
+      scheduledDate: { gte: since },
+      runningPlan: { runningProfileId },
+    },
     select: { id: true, _count: { select: { executions: true } } },
   });
   for (const s of completedSessions) {
-    if (s._count.executions === 0 && (await restoreSessionIfOrphan(s.id))) {
+    if (s._count.executions === 0 && (await restoreSessionIfOrphan(s.id, athleteProfileId))) {
       report.sessionsRestored++;
     }
   }
@@ -121,11 +141,11 @@ export async function repairRunningRecords(lookbackDays = 120): Promise<RunningR
   // 5. Exactly one completed calendar card per run (batch-fetched calendar events, eliminating N+1)
   const [finalRuns, recentRunningEvents] = await Promise.all([
     prisma.runningExecution.findMany({
-      where: { runningProfileId: 'singleton', date: { gte: since } },
+      where: { runningProfileId, date: { gte: since } },
     }),
     prisma.calendarEvent.findMany({
       where: {
-        athleteProfileId: 'singleton',
+        athleteProfileId,
         eventType: 'running',
         date: { gte: since },
       },
@@ -161,6 +181,7 @@ export async function repairRunningRecords(lookbackDays = 120): Promise<RunningR
 
     for (const c of runCards) if (c.date !== run.date) affected.add(c.date);
     await harmonizeRunningCalendarEvents({
+      athleteProfileId,
       executionId: run.id,
       sessionId: run.runningSessionId,
       date: run.date,

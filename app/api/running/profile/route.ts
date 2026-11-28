@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { Prisma } from '@prisma/client';
 import { calculateKarvonenZones } from '@/lib/ai/running-prompts';
 import { dayOfWeekName } from '@/lib/dates';
@@ -29,13 +30,15 @@ function parsePaceToSeconds(val: unknown): number | null {
 }
 
 export async function GET(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   try {
     const profile = await prisma.runningProfile.findUnique({
-      where: { id: 'singleton' },
+      where: { id: runningProfileId },
       include: {
         runningPlans: {
           where: { status: 'active' },
@@ -63,7 +66,7 @@ export async function GET(req: NextRequest) {
 
       const calendarEvents = await prisma.calendarEvent.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           referenceModel: 'RunningSession',
           referenceId: { in: sessionIds },
         },
@@ -100,7 +103,7 @@ export async function GET(req: NextRequest) {
           hasUpdates = true;
         } else if (!calEvent && session.status === 'planned') {
           pendingMissingCalendarCreates.push({
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             date: session.scheduledDate,
             eventType: 'running',
             referenceId: session.id,
@@ -239,9 +242,11 @@ function normalizeAvailableDays(val: unknown): { isValid: boolean; days: string[
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   try {
     const body = await req.json();
@@ -307,21 +312,15 @@ export async function POST(req: NextRequest) {
       ...(hrZones ? { hrZones: hrZones as unknown as Prisma.InputJsonValue } : {}),
     };
 
-    await prisma.athleteProfile.upsert({
-      where: { id: 'singleton' },
-      update: {},
-      create: { id: 'singleton', sessionDurationMin: 60 },
-    });
-
     const profile = await prisma.runningProfile.upsert({
-      where: { id: 'singleton' },
+      where: { id: runningProfileId },
       update: {
-        athleteProfileId: 'singleton',
+        athleteProfileId,
         ...dataToSave,
       },
       create: {
-        id: 'singleton',
-        athleteProfileId: 'singleton',
+        id: runningProfileId,
+        athleteProfileId,
         ...dataToSave,
       },
       include: {

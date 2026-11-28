@@ -13,6 +13,14 @@ test('Exercise Biomechanics: movement patterns map to evidence-based energy mult
   assert.equal(squat.category, 'compound_lower');
   assert.equal(squat.multiplier, 1.35);
 
+  const pulldown = getExerciseCategoryAndMultiplier('Puxada Frontal', 'vertical_pull');
+  assert.equal(pulldown.category, 'compound_upper');
+  assert.equal(pulldown.multiplier, 1.0);
+
+  const pulldownNoPattern = getExerciseCategoryAndMultiplier('Puxada Frontal', null);
+  assert.equal(pulldownNoPattern.category, 'compound_upper');
+  assert.equal(pulldownNoPattern.multiplier, 1.0);
+
   const legPress = getExerciseCategoryAndMultiplier('Leg Press 45', null);
   assert.equal(legPress.category, 'compound_lower');
   assert.equal(legPress.multiplier, 1.35);
@@ -92,6 +100,8 @@ test('Strength Calorie Engine: typical 10,000 kg volume-load session produces ph
 
   // In empirical studies (Abboud 2013, Scott 2011), ~10,000 kg volume-load session burns ~250-450 kcal
   assert.ok(result.totalCalories >= 280 && result.totalCalories <= 460, `Calories should be in range, got ${result.totalCalories}`);
+  assert.ok(result.netCalories > 0 && result.netCalories < result.totalCalories, 'Net calories should deduct resting BMR');
+  assert.ok(result.restingCalories > 0, 'Resting calories should be positive');
   assert.ok(result.epocCalories > 0, 'EPOC afterburn should be non-zero');
   assert.equal(result.epocFactor, 0.12, 'Session RPE 8.0 should trigger 12% EPOC');
 
@@ -186,4 +196,53 @@ test('Cross-Training Calorie Engine: MET and intensity scaling', () => {
   const sprintMetcon = getBaseMetForActivity('crossfit', 9.5);
   const emomMetcon = getBaseMetForActivity('crossfit', 7.0);
   assert.ok(sprintMetcon.baseMet > emomMetcon.baseMet);
+
+  // Full 60-min CrossFit class uses realistic WOD + skill/warmup duty cycle (not 1,000+ kcal)
+  const fullClass = calculateCrossTrainingCalories({
+    athleteWeightKg: 75,
+    durationMinutes: 60,
+    activityType: 'crossfit',
+    sessionRpe: 8.0,
+  });
+  assert.ok(
+    fullClass.totalCalories >= 480 && fullClass.totalCalories <= 680,
+    `60-min CrossFit class should burn realistic 480-680 kcal, got ${fullClass.totalCalories}`
+  );
+  assert.ok(fullClass.netCalories < fullClass.totalCalories && fullClass.netCalories > 0);
+});
+
+test('Strength Calorie Engine: skips 0-rep sets, bounds short session duration, and scales angled sleds', () => {
+  const zeroRepSession = calculateStrengthCalories({
+    athleteWeightKg: 75,
+    durationMinutes: 60,
+    exercises: [
+      {
+        exerciseName: 'Supino Reto',
+        sets: [{ reps: 0, loadKg: 80 }],
+      },
+    ],
+  });
+  assert.equal(zeroRepSession.totalCalories, 0);
+  assert.equal(zeroRepSession.netCalories, 0);
+
+  // Quick 4-set workout should not charge 60 minutes of inter-set resting burn
+  const shortSession = calculateStrengthCalories({
+    athleteWeightKg: 80,
+    durationMinutes: 60,
+    sessionRpe: 7.5,
+    exercises: [
+      {
+        exerciseName: 'Leg Press 45',
+        movementPattern: 'squat',
+        sets: [
+          { reps: 12, loadKg: 200 },
+          { reps: 12, loadKg: 200 },
+          { reps: 12, loadKg: 200 },
+          { reps: 12, loadKg: 200 },
+        ],
+      },
+    ],
+  });
+  assert.ok(shortSession.totalCalories > 80 && shortSession.totalCalories < 220, `Got ${shortSession.totalCalories}`);
+  assert.equal(shortSession.totalVolumeLoadKg, 9600);
 });

@@ -5,7 +5,13 @@ import {
   verifyCalendarFeedToken,
 } from '@/lib/auth';
 
-const PUBLIC_API_PREFIXES = ['/api/auth/login', '/api/auth/logout', '/api/strava/webhook'];
+const PUBLIC_API_PREFIXES = [
+  '/api/auth/login',
+  '/api/auth/logout',
+  '/api/auth/bootstrap-status',
+  '/api/auth/setup-owner',
+  '/api/strava/webhook',
+];
 
 export function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;

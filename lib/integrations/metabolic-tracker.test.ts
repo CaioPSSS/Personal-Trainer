@@ -151,6 +151,7 @@ test('Metabolic Tracker SSRF: validateMetabolicTrackerUrl enforces HTTPS allowli
 test('Metabolic Tracker: fetchFromMetabolicTracker retries candidate secrets on HTTP 401 and blocks redirects', async () => {
   const receivedTokens: string[] = [];
   let redirectMode = false;
+  let capturedBody: Record<string, unknown> | null = null;
 
   const server = http.createServer((req, res) => {
     if (redirectMode) {
@@ -163,7 +164,23 @@ test('Metabolic Tracker: fetchFromMetabolicTracker retries candidate secrets on 
     const token = auth.replace(/^Bearer\s+/i, '');
     receivedTokens.push(token);
 
+    if (req.method === 'POST') {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += chunk;
+      });
+      req.on('end', () => {
+        capturedBody = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      return;
+    }
+
     if (token === 'fresh-app-password') {
+      assert.strictEqual(req.headers['x-source-app'], 'Personal-Trainer');
+      assert.strictEqual(req.headers['x-sync-schema-version'], '2');
+      assert.strictEqual(req.headers['x-user-email'], 'atleta@example.com');
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'connected' }));
     } else {
@@ -188,10 +205,26 @@ test('Metabolic Tracker: fetchFromMetabolicTracker retries candidate secrets on 
           '/api/integrations/trainer/test',
           {},
           3000,
-          { allowInsecureLocalhostForTest: true }
+          { allowInsecureLocalhostForTest: true, userEmail: 'atleta@example.com' }
         );
         assert.strictEqual(response.status, 200);
         assert.deepStrictEqual(receivedTokens, ['stale-secret', 'fresh-app-password']);
+
+        const syncRes = await syncActivityToMetabolicTracker(
+          {
+            date: '2026-11-28',
+            caloriesBurned: 588,
+            grossCaloriesBurned: 588,
+            netCaloriesBurned: 492,
+            trainingType: 'Híbrido',
+            workoutTitle: 'Musculação + Corrida 5.0 km',
+          },
+          { allowInsecureLocalhostForTest: true, userEmail: 'atleta@example.com' }
+        );
+        assert.strictEqual(syncRes.success, true);
+        assert.strictEqual(capturedBody?.['schemaVersion'], 2);
+        assert.strictEqual(capturedBody?.['syncMode'], 'replace_daily_total');
+        assert.strictEqual(capturedBody?.['userEmail'], 'atleta@example.com');
 
         redirectMode = true;
         await assert.rejects(() =>

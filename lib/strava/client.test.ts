@@ -280,3 +280,24 @@ test('Strava Client: pickBestSessionMatch prefers exact-date sessions and breaks
   const strict = pickBestSessionMatch('2026-10-02', 4.6, candidates, false);
   assert.equal(strict, null);
 });
+
+test('Strava Client: mapStravaActivityToExecution uses Strava calories and ignores running power kilojoules', () => {
+  const runWithCalories = mapStravaActivityToExecution({
+    id: 'run-cal',
+    distance: 5000,
+    moving_time: 1500,
+    calories: 412.6,
+    kilojoules: 999,
+    type: 'Run',
+  });
+  assert.equal(runWithCalories.caloriesBurned, 413);
+
+  const runWithOnlyKilojoules = mapStravaActivityToExecution({
+    id: 'run-kj',
+    distance: 5000,
+    moving_time: 1500,
+    kilojoules: 850,
+    type: 'Run',
+  });
+  assert.equal(runWithOnlyKilojoules.caloriesBurned, null);
+});

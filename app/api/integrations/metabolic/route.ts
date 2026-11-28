@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import {
   fetchDailyNutrition,
   reconcileEcosystemRange,
@@ -12,9 +13,11 @@ import { isISODate, todayISO, shiftISODate } from '@/lib/dates';
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
-  if (!isAuthorized(request)) {
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
     const { searchParams } = new URL(request.url);
@@ -28,7 +31,7 @@ export async function GET(request: NextRequest) {
       }
       // 1. Tenta buscar do cache local em WellnessDaily
       const cached = await prisma.wellnessDaily.findUnique({
-        where: { athleteProfileId_date: { athleteProfileId: 'singleton', date } },
+        where: { athleteProfileId_date: { athleteProfileId, date } },
       });
 
       if (cached && (cached.caloriesConsumed != null || cached.calorieTarget != null)) {
@@ -47,7 +50,7 @@ export async function GET(request: NextRequest) {
       }
 
       // Se não estiver em cache, tenta buscar do Rastreador
-      const live = await fetchDailyNutrition(date);
+      const live = await fetchDailyNutrition(date, athleteProfileId);
       return NextResponse.json({
         success: true,
         source: live ? 'live' : 'not_found',
@@ -61,7 +64,7 @@ export async function GET(request: NextRequest) {
       }
       const logs = await prisma.wellnessDaily.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: { gte: startDate, lte: endDate },
         },
         orderBy: { date: 'asc' },
@@ -88,22 +91,25 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!isAuthorized(request)) {
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId, userEmail } = tenant;
 
   try {
     const body = await request.json().catch(() => ({}));
     const action = body.action || 'reconcile';
 
     if (action === 'test_connection') {
-      const { url } = await getSyncConfig();
+      const { url } = await getSyncConfig({ athleteProfileId, userEmail });
 
       try {
         const { response: res } = await fetchFromMetabolicTracker(
           '/api/integrations/trainer/test',
           { method: 'GET' },
-          3000
+          3000,
+          { athleteProfileId, userEmail }
         );
 
         if (res.ok) {
@@ -143,7 +149,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const result = await reconcileEcosystemRange(startDate, endDate);
+    const result = await reconcileEcosystemRange(startDate, endDate, athleteProfileId);
 
     return NextResponse.json({
       success: true,

@@ -4,21 +4,22 @@
 This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` before writing any code. Heed deprecation notices.
 <!-- END:nextjs-agent-rules -->
 
-## Development State (2026-11-23)
+## Development State (2026-11-28)
 
 ### Current Milestone
-- Full Audit Remediation & Domain Fidelity Evolution: PostgreSQL schema enums & versioned migrations, deterministic biomechanical/clinical AI safety filter, hybrid multi-sport coaching context, collision-aware skip/unskip & radar scheduling, editable profile/integrations Settings UI, WCAG dialog accessibility, and genuine unit test coverage.
+- Multi-User Isolation, Calorie Engine Calibration & Metabolic Sync v2: Email + scrypt password authentication (`AppUser` owner/member), lossless migration of legacy `'singleton'` data to the Owner account, isolated `cuid()` profiles/Strava/AI context per user, calibrated strength/CrossFit/running `gross` + `net` calorie engines, same-day multi-template workout preservation, and idempotent Sync v2 (`replace_daily_total` + `x-user-email`).
 
 ### Implemented & Hardened Systems
 1. **Database Schema & Migrations (`prisma/`)**:
-   - Evolved [`prisma/schema.prisma`](file:///c:/Users/souza/Personal-Trainer/prisma/schema.prisma) with typed enums (`PlanStatus`, `ScheduleStatus`, `WorkoutExecutionStatus`, `RunningSource`, `SkipStrategy`), composite primary key `@@id([athleteProfileId, date])` on `WellnessDaily`, optional FKs linking `RunningProfile`/`StravaIntegration`/`ExerciseSwapSuggestion` to `AthleteProfile`, `WorkoutExecution.workoutDayTemplateId`, and `CalendarEvent.skipStrategy`.
-   - Added baseline + evolution SQL migrations under [`prisma/migrations/`](file:///c:/Users/souza/Personal-Trainer/prisma/migrations/20261123000000_domain_fidelity_evolution/migration.sql), [`package.json`](file:///c:/Users/souza/Personal-Trainer/package.json) `prisma generate && next build` pipeline scripts, and complete [`.env.example`](file:///c:/Users/souza/Personal-Trainer/.env.example) documentation.
+   - Evolved [`prisma/schema.prisma`](file:///c:/Users/souza/Personal-Trainer/prisma/schema.prisma) with `UserRole` (`owner`/`member`), `AppUser` (`email` unique, `passwordHash`), `AthleteProfile.userId`, `AiRunLog.athleteProfileId`, and `cuid()` defaults on `AthleteProfile`/`RunningProfile`/`StravaIntegration`.
+   - Added SQL migrations under [`prisma/migrations/`](file:///c:/Users/souza/Personal-Trainer/prisma/migrations/20261128000000_multi_user_isolation/migration.sql), [`package.json`](file:///c:/Users/souza/Personal-Trainer/package.json) `prisma generate && next build` pipeline scripts, and complete [`.env.example`](file:///c:/Users/souza/Personal-Trainer/.env.example) documentation.
 
-2. **Security, Auth, Timezone & Reliability**:
-   - [`lib/auth.ts`](file:///c:/Users/souza/Personal-Trainer/lib/auth.ts): fail-closed token enforcement, timing-safe HMAC signed session & `.ics` calendar feed tokens, strict same-origin (`sec-fetch-site`, `origin`/`referer` vs host) protection against CSRF, zero dependency on `NEXT_PUBLIC_INTERNAL_SECRET` or unverified headers.
-   - [`lib/integrations/metabolic-tracker.ts`](file:///c:/Users/souza/Personal-Trainer/lib/integrations/metabolic-tracker.ts) & [`app/api/integrations/metabolic/route.ts`](file:///c:/Users/souza/Personal-Trainer/app/api/integrations/metabolic/route.ts): strict HTTPS/IP SSRF allowlist blocking loopback/private/link-local targets (`redirect: 'error'`).
-   - [`lib/dates.ts`](file:///c:/Users/souza/Personal-Trainer/lib/dates.ts) & [`lib/dateUtils.ts`](file:///c:/Users/souza/Personal-Trainer/lib/dateUtils.ts): strict `America/Sao_Paulo` calendar date discipline without UTC drift.
-   - [`lib/ai/openrouter.ts`](file:///c:/Users/souza/Personal-Trainer/lib/ai/openrouter.ts) & [`lib/strava/client.ts`](file:///c:/Users/souza/Personal-Trainer/lib/strava/client.ts): `AbortController` request timeouts (`75s` OpenRouter, `15s` Strava), lossless `fixMojibake` (`Ã\u00a0` preservation), and Ajv structured JSON contract validation (`lib/ai/contracts.ts`, `lib/ai/running-contracts.ts`).
+2. **Multi-User Security, Auth & Tenant Isolation**:
+   - [`lib/auth.ts`](file:///c:/Users/souza/Personal-Trainer/lib/auth.ts) & [`lib/user-context.ts`](file:///c:/Users/souza/Personal-Trainer/lib/user-context.ts): `scrypt` password hashing, `v2` user-bound HMAC session cookies, per-user `v2` `.ics` feed tokens (`resolveCalendarFeedAthleteId`), fail-closed `resolveRequestTenant` / `resolveServerComponentTenant`, owner bootstrap (`/api/auth/setup-owner`), and owner user management (`/api/users` + [`SettingsClient.tsx`](file:///c:/Users/souza/Personal-Trainer/app/components/SettingsClient.tsx)).
+   - [`lib/integrations/metabolic-tracker.ts`](file:///c:/Users/souza/Personal-Trainer/lib/integrations/metabolic-tracker.ts) & [`app/api/integrations/metabolic/route.ts`](file:///c:/Users/souza/Personal-Trainer/app/api/integrations/metabolic/route.ts): strict HTTPS/IP SSRF allowlist (`redirect: 'error'`) and Sync v2 (`schemaVersion: 2`, `syncMode: 'replace_daily_total'`, `x-user-email`, `grossCaloriesBurned` / `netCaloriesBurned`, and `clearIfEmpty` on empty days during 14-day reconciliation).
+
+3. **Calorie Calibration & Multi-Sport Fidelity**:
+   - [`lib/calories/strength-calories.ts`](file:///c:/Users/souza/Personal-Trainer/lib/calories/strength-calories.ts), [`lib/calories/crosstraining-calories.ts`](file:///c:/Users/souza/Personal-Trainer/lib/calories/crosstraining-calories.ts), [`lib/calories/running-calories.ts`](file:///c:/Users/souza/Personal-Trainer/lib/calories/running-calories.ts), [`lib/strava/client.ts`](file:///c:/Users/souza/Personal-Trainer/lib/strava/client.ts): `netCalories` + `restingCalories` reporting, compound-upper classification fix (`Puxada Frontal`), angled-sled leverage scaling (`0.5x`), bounded active duration, CrossFit duty-cycle calibration without double-RPE inflation, ignoring running power `kilojoules` as `kcal`, and same-day multi-template strength preservation in [`app/api/workout/today/route.ts`](file:///c:/Users/souza/Personal-Trainer/app/api/workout/today/route.ts).
 
 3. **AI Safety, Prompt Hygiene & Hybrid Context**:
    - [`lib/ai/safety-filter.ts`](file:///c:/Users/souza/Personal-Trainer/lib/ai/safety-filter.ts): deterministic joint-restriction contraindication checks, equipment filtering, swap filtering, and post-generation plan sanitization (`sanitizePlanPrescriptions`).
@@ -33,5 +34,5 @@ This version has breaking changes — APIs, conventions, and file structure may 
 ### Verification Notes
 - Schema offline check: `npx prisma validate` & `npx prisma generate` (with localhost placeholder Postgres URLs) -> exit 0.
 - Typecheck: `npx tsc --noEmit` -> 0 errors.
-- Linter: `npx eslint app/ lib/ proxy.ts next.config.ts` & `npm run lint` -> 0 errors / 0 warnings.
-- Unit tests: `npx tsx --test` -> 126/126 tests passing.
+- Linter: `npm run lint` -> 0 errors / 0 warnings.
+- Unit tests: `npx tsx --test` -> 129/129 tests passing.

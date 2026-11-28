@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { todayISO, isISODate, diffISODaysSigned } from '@/lib/dates';
 import {
   applyDeloadToPrescription,
@@ -53,9 +54,11 @@ interface WorkoutPayload {
 }
 
 export async function GET(request: NextRequest) {
-  if (!isAuthorized(request)) {
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
     const { searchParams } = new URL(request.url);
@@ -64,7 +67,7 @@ export async function GET(request: NextRequest) {
     // 1. Fetch active mesocycle plan
     const activePlan = await prisma.mesocyclePlan.findFirst({
       where: {
-        athleteProfileId: 'singleton',
+        athleteProfileId,
         status: 'active',
       },
       orderBy: {
@@ -100,7 +103,7 @@ export async function GET(request: NextRequest) {
     // 3. Check if there is a strength workout scheduled on the calendar for this date!
     const calendarStrengthEvent = await prisma.calendarEvent.findFirst({
       where: {
-        athleteProfileId: 'singleton',
+        athleteProfileId,
         date: date,
         eventType: 'strength',
       },
@@ -125,7 +128,7 @@ export async function GET(request: NextRequest) {
     if (!workoutToday) {
       const completedWorkouts = await prisma.workoutExecution.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           mesocyclePlanId: activePlan.id,
           status: 'completed',
         },
@@ -138,7 +141,7 @@ export async function GET(request: NextRequest) {
       if (completedWorkouts.length > 0) {
         const lastWorkout = await prisma.workoutExecution.findFirst({
           where: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             mesocyclePlanId: activePlan.id,
             status: 'completed',
           },
@@ -195,7 +198,7 @@ export async function GET(request: NextRequest) {
       const historicalExecutions = await prisma.exerciseExecution.findMany({
         where: {
           workoutExecution: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             status: 'completed',
             date: { lt: date },
           },
@@ -277,13 +280,14 @@ export async function GET(request: NextRequest) {
     // 6. Fetch existing local wellness, workout & hybrid readiness (non-blocking refresh via after())
     const [existingWellness, existingWorkout, hybridContext] = await Promise.all([
       prisma.wellnessDaily.findUnique({
-        where: { athleteProfileId_date: { athleteProfileId: 'singleton', date } },
+        where: { athleteProfileId_date: { athleteProfileId, date } },
       }),
       prisma.workoutExecution.findFirst({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date,
         },
+        orderBy: { createdAt: 'desc' },
         include: {
           exerciseExecutions: {
             include: {
@@ -292,7 +296,7 @@ export async function GET(request: NextRequest) {
           },
         },
       }),
-      fetchHybridCoachingContext(date),
+      fetchHybridCoachingContext(athleteProfileId, date),
     ]);
 
     if (
@@ -303,7 +307,7 @@ export async function GET(request: NextRequest) {
     ) {
       after(async () => {
         try {
-          await fetchDailyNutrition(date);
+          await fetchDailyNutrition(date, athleteProfileId);
         } catch {
           // Silently ignore background refresh failures
         }
@@ -362,9 +366,11 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!isAuthorized(request)) {
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId } = tenant;
 
   try {
     const body = await request.json();
@@ -397,7 +403,7 @@ export async function POST(request: NextRequest) {
 
     if (hasCompletedExercises && workout) {
       // Resolve athlete weight for the workout date
-      const athleteWeightKg = await resolveAthleteWeightKg('singleton', date);
+      const athleteWeightKg = await resolveAthleteWeightKg(athleteProfileId, date);
 
       // Calculate strength training caloric expenditure
       calculatedCalories = calculateStrengthCalories({
@@ -421,7 +427,7 @@ export async function POST(request: NextRequest) {
       // 1. Upsert Wellness log if provided
       if (wellness) {
         await tx.wellnessDaily.upsert({
-          where: { athleteProfileId_date: { athleteProfileId: 'singleton', date } },
+          where: { athleteProfileId_date: { athleteProfileId, date } },
           update: {
             sleepHours: wellness.sleepHours ? parseFloat(String(wellness.sleepHours)) : null,
             fatigueLevel: wellness.fatigueLevel ? parseInt(String(wellness.fatigueLevel)) : null,
@@ -433,7 +439,7 @@ export async function POST(request: NextRequest) {
           },
           create: {
             date,
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             sleepHours: wellness.sleepHours ? parseFloat(String(wellness.sleepHours)) : null,
             fatigueLevel: wellness.fatigueLevel ? parseInt(String(wellness.fatigueLevel)) : null,
             sorenessLevel: wellness.sorenessLevel ? parseInt(String(wellness.sorenessLevel)) : null,
@@ -445,22 +451,33 @@ export async function POST(request: NextRequest) {
         });
       }
 
-      // 2. Overwrite Workout execution if provided and has completed exercises
+      // 2. Replace same-template WorkoutExecution on this date (preserving distinct templates on the same day)
       if (hasCompletedExercises && workout) {
-        // Delete any existing workout executions on the same date
-        await tx.workoutExecution.deleteMany({
+        const targetTemplateId = workout.workoutDayTemplateId || null;
+        const previousSameTemplate = await tx.workoutExecution.findMany({
           where: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             date,
+            workoutDayTemplateId: targetTemplateId,
           },
+          select: { id: true },
         });
+        const previousSameTemplateIds = previousSameTemplate.map((w) => w.id);
+
+        if (previousSameTemplateIds.length > 0) {
+          await tx.workoutExecution.deleteMany({
+            where: {
+              id: { in: previousSameTemplateIds },
+            },
+          });
+        }
 
         // Create the new WorkoutExecution with its exercises, sets, and calories
         const workoutExecution = await tx.workoutExecution.create({
           data: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             mesocyclePlanId: mesocyclePlanId || null,
-            workoutDayTemplateId: workout.workoutDayTemplateId || null,
+            workoutDayTemplateId: targetTemplateId,
             date,
             status: 'completed',
             sessionRpe: workout.sessionRpe ? parseFloat(String(workout.sessionRpe)) : null,
@@ -492,7 +509,7 @@ export async function POST(request: NextRequest) {
 
         createdWorkoutExecutionId = workoutExecution.id;
 
-        // 3. Sync CalendarEvent on workout completion
+        // 3. Sync CalendarEvent on workout completion (matching template/previous execution or planned slot)
         let workoutTitle = workout.name || 'Treino de Força';
         if (workout.workoutDayTemplateId) {
           const t = await tx.workoutDayTemplate.findUnique({
@@ -514,58 +531,49 @@ export async function POST(request: NextRequest) {
           }
         }
 
-        // Mark any existing planned CalendarEvent on that date as completed
-        const plannedUpdated = await tx.calendarEvent.updateMany({
+        const dateStrengthEvents = await tx.calendarEvent.findMany({
           where: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             date,
             eventType: 'strength',
-            status: 'planned',
           },
-          data: {
-            status: 'completed',
-            referenceModel: 'WorkoutExecution',
-            referenceId: workoutExecution.id,
-            title: workoutTitle,
-            caloriesBurned: calculatedCalories?.totalCalories ?? null,
-          },
+          orderBy: { sortOrder: 'asc' },
         });
 
-        // If no planned event was updated, check if an existing strength event exists on this date
-        if (plannedUpdated.count === 0) {
-          const existingEvent = await tx.calendarEvent.findFirst({
-            where: {
-              athleteProfileId: 'singleton',
-              date,
-              eventType: 'strength',
+        const matchingEvent =
+          dateStrengthEvents.find(
+            (ev) =>
+              (targetTemplateId && ev.referenceId === targetTemplateId) ||
+              (ev.referenceId && previousSameTemplateIds.includes(ev.referenceId))
+          ) ||
+          dateStrengthEvents.find((ev) => ev.status === 'planned') ||
+          null;
+
+        if (matchingEvent) {
+          await tx.calendarEvent.update({
+            where: { id: matchingEvent.id },
+            data: {
+              status: 'completed',
+              referenceModel: 'WorkoutExecution',
+              referenceId: workoutExecution.id,
+              title: workoutTitle,
+              caloriesBurned: calculatedCalories?.totalCalories ?? null,
             },
           });
-
-          if (existingEvent) {
-            await tx.calendarEvent.update({
-              where: { id: existingEvent.id },
-              data: {
-                status: 'completed',
-                referenceModel: 'WorkoutExecution',
-                referenceId: workoutExecution.id,
-                title: workoutTitle,
-                caloriesBurned: calculatedCalories?.totalCalories ?? null,
-              },
-            });
-          } else {
-            await tx.calendarEvent.create({
-              data: {
-                athleteProfileId: 'singleton',
-                date,
-                eventType: 'strength',
-                referenceModel: 'WorkoutExecution',
-                referenceId: workoutExecution.id,
-                title: workoutTitle,
-                status: 'completed',
-                caloriesBurned: calculatedCalories?.totalCalories ?? null,
-              },
-            });
-          }
+        } else {
+          await tx.calendarEvent.create({
+            data: {
+              athleteProfileId,
+              date,
+              eventType: 'strength',
+              referenceModel: 'WorkoutExecution',
+              referenceId: workoutExecution.id,
+              title: workoutTitle,
+              status: 'completed',
+              sortOrder: dateStrengthEvents.length,
+              caloriesBurned: calculatedCalories?.totalCalories ?? null,
+            },
+          });
         }
       }
     });
@@ -573,11 +581,15 @@ export async function POST(request: NextRequest) {
     // 3. Sincroniza o dia consolidado (soma de todas as atividades) com o Meu Rastreador Metabólico via after()
     after(async () => {
       try {
-        await syncDayToMetabolicTracker(date, {
-          sleepHours: wellness?.sleepHours ? parseFloat(String(wellness.sleepHours)) : undefined,
-          bodyWeightKg: wellness?.bodyWeightKg ? parseFloat(String(wellness.bodyWeightKg)) : undefined,
-          stressLevel: wellness?.stressLevel ? parseInt(String(wellness.stressLevel)) : undefined,
-        });
+        await syncDayToMetabolicTracker(
+          date,
+          {
+            sleepHours: wellness?.sleepHours ? parseFloat(String(wellness.sleepHours)) : undefined,
+            bodyWeightKg: wellness?.bodyWeightKg ? parseFloat(String(wellness.bodyWeightKg)) : undefined,
+            stressLevel: wellness?.stressLevel ? parseInt(String(wellness.stressLevel)) : undefined,
+          },
+          athleteProfileId
+        );
       } catch (err) {
         console.warn('[MetabolicSync] Falha no sync consolidado com Rastreador:', err);
       }
@@ -666,7 +678,7 @@ export async function POST(request: NextRequest) {
     if (templateId) {
       previousWorkout = await prisma.workoutExecution.findFirst({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           status: 'completed',
           id: { not: createdWorkoutExecutionId || undefined },
           exerciseExecutions: {
@@ -695,7 +707,7 @@ export async function POST(request: NextRequest) {
       const exerciseNames = workout.exercises.map((e) => e.exerciseName);
       previousWorkout = await prisma.workoutExecution.findFirst({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           status: 'completed',
           id: { not: createdWorkoutExecutionId || undefined },
           exerciseExecutions: {
@@ -756,7 +768,7 @@ export async function POST(request: NextRequest) {
         ? await prisma.exerciseExecution.findMany({
             where: {
               workoutExecution: {
-                athleteProfileId: 'singleton',
+                athleteProfileId,
                 status: 'completed',
                 id: { not: createdWorkoutExecutionId || undefined },
               },

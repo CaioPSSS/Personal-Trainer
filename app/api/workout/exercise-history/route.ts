@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { calculateEstimated1RM } from '@/lib/analytics/hypertrophy-analytics';
 import { isSameExerciseName } from '@/lib/ai/exercise-swap';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
-  if (!isAuthorized(request)) {
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
@@ -22,7 +24,7 @@ export async function GET(request: NextRequest) {
     const recentExecutionsDesc = await prisma.exerciseExecution.findMany({
       where: {
         workoutExecution: {
-          athleteProfileId: 'singleton',
+          athleteProfileId: tenant.athleteProfileId,
           status: 'completed',
         },
       },

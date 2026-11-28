@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
-  if (!isAuthorized(request)) {
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
@@ -13,7 +15,7 @@ export async function GET(request: NextRequest) {
     // 1. Fetch active mesocycle plan and its latest coach brain entry
     const activePlan = await prisma.mesocyclePlan.findFirst({
       where: {
-        athleteProfileId: 'singleton',
+        athleteProfileId: tenant.athleteProfileId,
         status: 'active',
       },
       orderBy: {

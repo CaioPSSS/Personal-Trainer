@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { shiftISODate, todayISO } from '@/lib/dates';
 
 export const maxDuration = 300;
@@ -28,9 +29,11 @@ import { fetchHybridCoachingContext } from '@/lib/ai/hybrid-context';
 import { Prisma } from '@prisma/client';
 
 export async function POST(request: NextRequest) {
-  if (!isAuthorized(request)) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
+    return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   const analystCascade = resolveModelCascade(
     process.env.DATA_ANALYST_CASCADE,
@@ -38,15 +41,6 @@ export async function POST(request: NextRequest) {
   );
 
   try {
-    await prisma.athleteProfile.upsert({
-      where: { id: 'singleton' },
-      update: {},
-      create: {
-        id: 'singleton',
-        sessionDurationMin: 60,
-      },
-    });
-
     const fourteenDaysAgoStr = shiftISODate(todayISO(), -14);
 
     const [
@@ -60,9 +54,9 @@ export async function POST(request: NextRequest) {
       activeRunningPlan,
       recentRuns,
     ] = await Promise.all([
-      prisma.athleteProfile.findUnique({ where: { id: 'singleton' } }),
+      prisma.athleteProfile.findUnique({ where: { id: athleteProfileId } }),
       prisma.workoutExecution.findMany({
-        where: { athleteProfileId: 'singleton' },
+        where: { athleteProfileId },
         orderBy: { date: 'desc' },
         take: 56,
         include: {
@@ -74,13 +68,13 @@ export async function POST(request: NextRequest) {
         },
       }),
       prisma.wellnessDaily.findMany({
-        where: { athleteProfileId: 'singleton' },
+        where: { athleteProfileId },
         orderBy: { date: 'desc' },
         take: 28,
       }),
       prisma.mesocyclePlan.findFirst({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           status: 'active',
         },
         include: {
@@ -95,12 +89,13 @@ export async function POST(request: NextRequest) {
         },
       }),
       prisma.exerciseSwapSuggestion.findMany({
+        where: { athleteProfileId },
         orderBy: { createdAt: 'desc' },
         take: 60,
       }),
-      fetchHybridCoachingContext(),
+      fetchHybridCoachingContext(athleteProfileId),
       prisma.runningProfile.findUnique({
-        where: { id: 'singleton' },
+        where: { id: runningProfileId },
         select: {
           primaryObjective: true,
           weeklyRunsTarget: true,
@@ -109,7 +104,7 @@ export async function POST(request: NextRequest) {
         },
       }),
       prisma.runningPlan.findFirst({
-        where: { runningProfileId: 'singleton', status: 'active' },
+        where: { runningProfileId, status: 'active' },
         orderBy: { createdAt: 'desc' },
         select: {
           title: true,
@@ -128,7 +123,7 @@ export async function POST(request: NextRequest) {
         },
       }),
       prisma.runningExecution.findMany({
-        where: { runningProfileId: 'singleton', date: { gte: fourteenDaysAgoStr } },
+        where: { runningProfileId, date: { gte: fourteenDaysAgoStr } },
         orderBy: { date: 'desc' },
         select: {
           date: true,
@@ -190,6 +185,7 @@ export async function POST(request: NextRequest) {
 
     await prisma.aiRunLog.create({
       data: {
+        athleteProfileId,
         runType: 'data_analyst_cycle_review',
         mode: 'cycle_analysis',
         status: 'success',
@@ -226,6 +222,7 @@ export async function POST(request: NextRequest) {
     try {
       await prisma.aiRunLog.create({
         data: {
+          athleteProfileId,
           runType: 'data_analyst_cycle_review',
           mode: 'cycle_analysis',
           status: 'failed',

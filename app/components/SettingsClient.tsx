@@ -23,6 +23,10 @@ import {
   LogOut,
   Save,
   Link2,
+  Users,
+  UserPlus,
+  KeyRound,
+  Mail,
 } from 'lucide-react';
 import { useToast } from '@/app/components/ToastProvider';
 import HealthDisclaimer from '@/app/components/HealthDisclaimer';
@@ -42,6 +46,15 @@ interface RunningProfileInfo {
   availableDays?: unknown;
   weeklyRunsTarget?: number | null;
   hrZones?: unknown;
+}
+
+interface ManagedUserInfo {
+  id: string;
+  email: string;
+  name: string | null;
+  role: 'owner' | 'member';
+  isActive: boolean;
+  createdAt?: string;
 }
 
 interface SettingsClientProps {
@@ -67,6 +80,13 @@ interface SettingsClientProps {
   athleteStravaId?: number | null;
   stravaScope?: string | null;
   stravaClientConfigured?: boolean;
+  currentUser?: {
+    id: string;
+    email: string;
+    name: string | null;
+    role: 'owner' | 'member';
+  };
+  initialUsers?: ManagedUserInfo[];
 }
 
 function formatPaceSec(paceSec?: number | null): string {
@@ -143,11 +163,28 @@ export default function SettingsClient({
   athleteStravaId,
   stravaScope,
   stravaClientConfigured = false,
+  currentUser,
+  initialUsers = [],
 }: SettingsClientProps) {
   const router = useRouter();
   const { success, error: toastError, info } = useToast();
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSync, setLastSync] = useState<string | null>(initialLastSync ?? null);
+
+  // Account & Multi-user management state
+  const [accountEmail, setAccountEmail] = useState(currentUser?.email || '');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [isSavingAccount, setIsSavingAccount] = useState(false);
+
+  const [managedUsers, setManagedUsers] = useState<ManagedUserInfo[]>(initialUsers);
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [isCreatingUser, setIsCreatingUser] = useState(false);
+  const [resetPasswordTargetId, setResetPasswordTargetId] = useState<string | null>(null);
+  const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
 
   // Editable Athlete Profile & Equipment state
   const [displayName, setDisplayName] = useState<string>(athleteProfile?.displayName || '');
@@ -520,6 +557,130 @@ export default function SettingsClient({
       toastError('Erro ao salvar preferências de corrida.');
     } finally {
       setIsSavingRunningSchedule(false);
+    }
+  };
+
+  const handleUpdateAccount = async () => {
+    setIsSavingAccount(true);
+    try {
+      const res = await fetch('/api/users', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: accountEmail.trim(),
+          ...(newPassword ? { currentPassword, newPassword } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toastError(data.error || 'Falha ao atualizar credenciais.');
+        return;
+      }
+      setCurrentPassword('');
+      setNewPassword('');
+      success('Credenciais da conta atualizadas!', 'Conta');
+      router.refresh();
+    } catch {
+      toastError('Erro de rede ao atualizar conta.');
+    } finally {
+      setIsSavingAccount(false);
+    }
+  };
+
+  const handleCreateUser = async () => {
+    if (!newUserEmail.trim() || newUserPassword.length < 8) {
+      toastError('Informe e-mail válido e senha com pelo menos 8 caracteres.');
+      return;
+    }
+    setIsCreatingUser(true);
+    try {
+      const res = await fetch('/api/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: newUserName.trim(),
+          email: newUserEmail.trim(),
+          password: newUserPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toastError(data.error || 'Falha ao criar usuário.');
+        return;
+      }
+      if (data.user) {
+        setManagedUsers((prev) => [...prev, data.user]);
+      }
+      setNewUserName('');
+      setNewUserEmail('');
+      setNewUserPassword('');
+      success(
+        `Usuário ${data.user?.email} criado com dados 100% isolados!`,
+        'Novo Usuário'
+      );
+    } catch {
+      toastError('Erro de rede ao criar usuário.');
+    } finally {
+      setIsCreatingUser(false);
+    }
+  };
+
+  const handleToggleUserActive = async (user: ManagedUserInfo) => {
+    setUpdatingUserId(user.id);
+    try {
+      const res = await fetch('/api/users', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'admin_update',
+          userId: user.id,
+          isActive: !user.isActive,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toastError(data.error || 'Falha ao atualizar status do usuário.');
+        return;
+      }
+      setManagedUsers((prev) =>
+        prev.map((u) => (u.id === user.id ? { ...u, isActive: Boolean(data.user?.isActive) } : u))
+      );
+      success(`Acesso de ${user.email} ${data.user?.isActive ? 'ativado' : 'desativado'}.`, 'Usuários');
+    } catch {
+      toastError('Erro de rede ao atualizar usuário.');
+    } finally {
+      setUpdatingUserId(null);
+    }
+  };
+
+  const handleAdminResetPassword = async (userId: string) => {
+    if (resetPasswordValue.length < 8) {
+      toastError('A nova senha deve ter pelo menos 8 caracteres.');
+      return;
+    }
+    setUpdatingUserId(userId);
+    try {
+      const res = await fetch('/api/users', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'admin_update',
+          userId,
+          newPassword: resetPasswordValue,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toastError(data.error || 'Falha ao redefinir senha.');
+        return;
+      }
+      setResetPasswordTargetId(null);
+      setResetPasswordValue('');
+      success('Senha redefinida com sucesso!', 'Usuários');
+    } catch {
+      toastError('Erro de rede ao redefinir senha.');
+    } finally {
+      setUpdatingUserId(null);
     }
   };
 
@@ -1365,6 +1526,254 @@ export default function SettingsClient({
       {/* Aviso de Saúde & Uso Responsável */}
       <HealthDisclaimer />
 
+      {/* Minha Conta & Credenciais */}
+      {currentUser && (
+        <div className="glass-card p-6 space-y-4 border-slate-800">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-800 flex-wrap gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400">
+                <KeyRound className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm sm:text-base font-bold text-slate-100">
+                  Minha Conta & Pareamento do Ecossistema
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Seu e-mail identifica exclusivamente seus treinos e sua dieta entre o Personal Trainer e o Rastreador Metabólico.
+                </p>
+              </div>
+            </div>
+            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+              {currentUser.role === 'owner' ? 'Administrador Principal' : 'Conta Individual'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div className="bg-slate-900/60 rounded-xl p-3 border border-slate-800/80 space-y-1.5">
+              <label htmlFor="account-email" className="text-slate-400 font-medium flex items-center gap-1">
+                <Mail className="w-3 h-3 text-indigo-400" />
+                <span>E-mail de Acesso & Sync</span>
+              </label>
+              <input
+                id="account-email"
+                type="email"
+                value={accountEmail}
+                onChange={(e) => setAccountEmail(e.target.value)}
+                className="w-full bg-slate-950/70 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-100 text-xs outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div className="bg-slate-900/60 rounded-xl p-3 border border-slate-800/80 space-y-1.5">
+              <label htmlFor="account-current-pass" className="text-slate-400 font-medium block">
+                Senha Atual (para alterar senha)
+              </label>
+              <input
+                id="account-current-pass"
+                type="password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Opcional se só mudar e-mail"
+                className="w-full bg-slate-950/70 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-100 text-xs outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div className="bg-slate-900/60 rounded-xl p-3 border border-slate-800/80 space-y-1.5">
+              <label htmlFor="account-new-pass" className="text-slate-400 font-medium block">
+                Nova Senha (mín. 8 caracteres)
+              </label>
+              <input
+                id="account-new-pass"
+                type="password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="Deixe vazio para manter"
+                className="w-full bg-slate-950/70 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-100 text-xs outline-none focus:border-indigo-500"
+              />
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleUpdateAccount}
+            disabled={isSavingAccount}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 text-xs font-bold transition cursor-pointer disabled:opacity-50"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{isSavingAccount ? 'Salvando...' : 'Atualizar Credenciais'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Owner-only Multi-User Management */}
+      {currentUser?.role === 'owner' && (
+        <div className="glass-card p-6 space-y-5 border-slate-800">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-800 flex-wrap gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-cyan-500/10 border border-cyan-500/20 flex items-center justify-center text-cyan-400">
+                <Users className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm sm:text-base font-bold text-slate-100">
+                  Gestão de Usuários (Contas 100% Isoladas)
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Adicione outra pessoa para usar todas as funções com treinos, Strava, calendário e IA totalmente separados.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-cyan-500/10 border border-cyan-500/25 p-3 text-xs text-cyan-200 leading-relaxed">
+            <strong>Pareamento com Meu Rastreador Metabólico:</strong> ao cadastrar o novo usuário aqui, crie a conta dele no Rastreador Metabólico usando <strong>exatamente o mesmo e-mail</strong> para que os gastos calóricos e a dieta sejam sincronizados por pessoa sem misturar dados.
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs items-end">
+            <div className="space-y-1">
+              <label htmlFor="new-user-name" className="text-slate-400 font-medium block">
+                Nome
+              </label>
+              <input
+                id="new-user-name"
+                type="text"
+                value={newUserName}
+                onChange={(e) => setNewUserName(e.target.value)}
+                placeholder="Ex: Maria"
+                className="w-full bg-slate-950/70 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-100 text-xs outline-none focus:border-cyan-500"
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="new-user-email" className="text-slate-400 font-medium block">
+                E-mail *
+              </label>
+              <input
+                id="new-user-email"
+                type="email"
+                value={newUserEmail}
+                onChange={(e) => setNewUserEmail(e.target.value)}
+                placeholder="usuario@email.com"
+                className="w-full bg-slate-950/70 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-100 text-xs outline-none focus:border-cyan-500"
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="new-user-password" className="text-slate-400 font-medium block">
+                Senha Inicial (mín. 8) *
+              </label>
+              <input
+                id="new-user-password"
+                type="password"
+                value={newUserPassword}
+                onChange={(e) => setNewUserPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full bg-slate-950/70 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-100 text-xs outline-none focus:border-cyan-500"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleCreateUser}
+              disabled={isCreatingUser}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white font-bold transition cursor-pointer disabled:opacity-50"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>{isCreatingUser ? 'Criando...' : 'Adicionar Usuário'}</span>
+            </button>
+          </div>
+
+          {managedUsers.length > 0 && (
+            <div className="space-y-2 pt-2">
+              {managedUsers.map((u) => (
+                <div
+                  key={u.id}
+                  className="p-3 rounded-xl bg-slate-900/60 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-slate-100">{u.name || u.email}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                          u.role === 'owner'
+                            ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                            : 'bg-slate-800 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {u.role === 'owner' ? 'Admin' : 'Membro'}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                          u.isActive
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                        }`}
+                      >
+                        {u.isActive ? 'Ativo' : 'Desativado'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 font-mono">{u.email}</p>
+                  </div>
+
+                  {u.id !== currentUser.id && (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {resetPasswordTargetId === u.id ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="password"
+                            value={resetPasswordValue}
+                            onChange={(e) => setResetPasswordValue(e.target.value)}
+                            placeholder="Nova senha (8+)"
+                            className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-100 outline-none focus:border-cyan-500 w-36"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleAdminResetPassword(u.id)}
+                            disabled={updatingUserId === u.id}
+                            className="px-2.5 py-1 rounded-lg bg-cyan-600/25 border border-cyan-500/40 text-cyan-200 font-semibold cursor-pointer"
+                          >
+                            Salvar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setResetPasswordTargetId(null);
+                              setResetPasswordValue('');
+                            }}
+                            className="px-2 py-1 rounded-lg bg-slate-800 text-slate-400 cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResetPasswordTargetId(u.id);
+                            setResetPasswordValue('');
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition cursor-pointer"
+                        >
+                          Redefinir Senha
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleUserActive(u)}
+                        disabled={updatingUserId === u.id}
+                        className={`px-2.5 py-1.5 rounded-lg border font-semibold transition cursor-pointer disabled:opacity-50 ${
+                          u.isActive
+                            ? 'border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300'
+                            : 'border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300'
+                        }`}
+                      >
+                        {u.isActive ? 'Desativar' : 'Ativar'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Security & System Info */}
       <div className="p-4 rounded-xl border border-slate-800 bg-slate-900/30 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
         <div className="flex items-center gap-2">
@@ -1376,6 +1785,16 @@ export default function SettingsClient({
           <button
             type="button"
             onClick={async () => {
+              try {
+                const toRemove: string[] = [];
+                for (let i = 0; i < localStorage.length; i++) {
+                  const k = localStorage.key(i);
+                  if (k && k.startsWith('workout-draft')) toRemove.push(k);
+                }
+                toRemove.forEach((k) => localStorage.removeItem(k));
+              } catch {
+                // ignore
+              }
               try {
                 await fetch('/api/auth/logout', { method: 'POST' });
               } catch {

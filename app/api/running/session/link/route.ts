@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 
 export const dynamic = 'force-dynamic';
 
@@ -10,7 +11,8 @@ export const dynamic = 'force-dynamic';
  * for quick matching in calendar and running views.
  */
 export async function GET(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
@@ -21,7 +23,7 @@ export async function GET(req: NextRequest) {
     // 1. Fetch active running plan
     const activePlan = await prisma.runningPlan.findFirst({
       where: {
-        runningProfileId: 'singleton',
+        runningProfileId: tenant.runningProfileId,
         status: 'active',
       },
       include: {
@@ -44,7 +46,7 @@ export async function GET(req: NextRequest) {
     // 2. Fetch unlinked running executions (Strava or manual)
     const unlinkedExecutions = await prisma.runningExecution.findMany({
       where: {
-        runningProfileId: 'singleton',
+        runningProfileId: tenant.runningProfileId,
         runningSessionId: null,
       },
       orderBy: { date: 'desc' },
@@ -91,9 +93,11 @@ export async function GET(req: NextRequest) {
  * harmonizing CalendarEvent records to avoid duplicate cards.
  */
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   try {
     const body = await req.json();
@@ -107,8 +111,8 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'unlink') {
-      const execution = await prisma.runningExecution.findUnique({
-        where: { id: executionId },
+      const execution = await prisma.runningExecution.findFirst({
+        where: { id: executionId, runningProfileId },
       });
 
       if (!execution) {
@@ -142,7 +146,7 @@ export async function POST(req: NextRequest) {
 
             const existingSessionEvent = await tx.calendarEvent.findFirst({
               where: {
-                athleteProfileId: 'singleton',
+                athleteProfileId,
                 eventType: 'running',
                 referenceId: session.id,
                 referenceModel: 'RunningSession',
@@ -162,7 +166,7 @@ export async function POST(req: NextRequest) {
             } else {
               await tx.calendarEvent.create({
                 data: {
-                  athleteProfileId: 'singleton',
+                  athleteProfileId,
                   date: session.scheduledDate,
                   eventType: 'running',
                   referenceId: session.id,
@@ -177,7 +181,7 @@ export async function POST(req: NextRequest) {
 
         const existingExecutionEvent = await tx.calendarEvent.findFirst({
           where: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             eventType: 'running',
             referenceId: executionId,
             referenceModel: 'RunningExecution',
@@ -188,7 +192,7 @@ export async function POST(req: NextRequest) {
         if (!existingExecutionEvent) {
           await tx.calendarEvent.create({
             data: {
-              athleteProfileId: 'singleton',
+              athleteProfileId,
               date: execution.date,
               eventType: 'running',
               referenceId: execution.id,
@@ -216,8 +220,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const execution = await prisma.runningExecution.findUnique({
-      where: { id: executionId },
+    const execution = await prisma.runningExecution.findFirst({
+      where: { id: executionId, runningProfileId },
     });
     if (!execution) {
       return NextResponse.json(
@@ -226,8 +230,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const session = await prisma.runningSession.findUnique({
-      where: { id: sessionId },
+    const session = await prisma.runningSession.findFirst({
+      where: { id: sessionId, runningPlan: { runningProfileId } },
     });
     if (!session) {
       return NextResponse.json(
@@ -249,7 +253,7 @@ export async function POST(req: NextRequest) {
 
       const sessionEvent = await tx.calendarEvent.findFirst({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           eventType: 'running',
           referenceId: sessionId,
         },
@@ -257,7 +261,7 @@ export async function POST(req: NextRequest) {
 
       const executionEvent = await tx.calendarEvent.findFirst({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           eventType: 'running',
           referenceId: executionId,
         },
@@ -307,7 +311,7 @@ export async function POST(req: NextRequest) {
       } else {
         await tx.calendarEvent.create({
           data: {
-            athleteProfileId: 'singleton',
+            athleteProfileId,
             date: execution.date,
             eventType: 'running',
             referenceId: execution.id,

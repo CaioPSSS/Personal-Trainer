@@ -37,8 +37,26 @@ enum SkipStrategy {
   skip_and_reschedule
 }
 
+enum UserRole {
+  owner
+  member
+}
+
+model AppUser {
+  id             String          @id @default(cuid())
+  email          String          @unique
+  name           String?
+  passwordHash   String
+  role           UserRole        @default(member)
+  isActive       Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  athleteProfile AthleteProfile?
+}
+
 model AthleteProfile {
-  id                  String   @id @default("singleton")
+  id                  String   @id @default(cuid())
+  userId              String?  @unique
   displayName         String?
   trainingAgeYears    Float?
   sessionDurationMin  Int      @default(60)
@@ -57,6 +75,7 @@ model AthleteProfile {
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
+  user                    AppUser?                @relation(fields: [userId], references: [id], onDelete: Cascade)
   mesocycles              MesocyclePlan[]
   workoutExecutions       WorkoutExecution[]
   wellnessLogs            WellnessDaily[]
@@ -274,6 +293,7 @@ model ExerciseSwapSuggestion {
 
 model AiRunLog {
   id                String   @id @default(cuid())
+  athleteProfileId  String?
   runType           String
   mode              String?
   status            String
@@ -287,6 +307,7 @@ model AiRunLog {
   errorMessage      String?  @db.Text
   createdAt         DateTime @default(now())
 
+  @@index([athleteProfileId, createdAt(sort: Desc)])
   @@index([runType, createdAt(sort: Desc)])
   @@index([status, createdAt(sort: Desc)])
 }
@@ -310,7 +331,7 @@ model CoachBrainEntry {
 // ============================================
 
 model RunningProfile {
-  id                   String   @id @default("singleton")
+  id                   String   @id @default(cuid())
   athleteProfileId     String?  @unique
   currentPace5kSec     Int?     // pace em segundos/km para 5K
   currentPace10kSec    Int?     // pace em segundos/km para 10K
@@ -459,7 +480,7 @@ model CrossTrainingActivity {
 // ============================================
 
 model StravaIntegration {
-  id                   String          @id @default("singleton")
+  id                   String          @id @default(cuid())
   athleteProfileId     String?         @unique
   accessToken          String          @db.Text
   refreshToken         String          @db.Text

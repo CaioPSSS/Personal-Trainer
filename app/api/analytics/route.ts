@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { todayISO, mondayOfISODate, shiftISODate } from '@/lib/dates';
 import {
   computeMesocycleComparison,
@@ -35,9 +36,11 @@ function formatWeekLabelFromISO(mondayStr: string): string {
 }
 
 export async function GET(request: NextRequest) {
-  if (!isAuthorized(request)) {
+  const tenant = await resolveRequestTenant(request);
+  if (!tenant) {
     return unauthorizedResponse();
   }
+  const { athleteProfileId, runningProfileId } = tenant;
 
   try {
     const todayStr = todayISO();
@@ -57,11 +60,11 @@ export async function GET(request: NextRequest) {
     const [runningProfile, runningExecutions, runningPlan, recentWellnessLogs, athleteProfile] =
       await Promise.all([
         prisma.runningProfile.findUnique({
-          where: { id: 'singleton' },
+          where: { id: runningProfileId },
         }),
         prisma.runningExecution.findMany({
           where: {
-            runningProfileId: 'singleton',
+            runningProfileId,
             date: { gte: oneYearAgoStr },
           },
           include: {
@@ -73,16 +76,16 @@ export async function GET(request: NextRequest) {
           take: 500,
         }),
         prisma.runningPlan.findFirst({
-          where: { runningProfileId: 'singleton', status: 'active' },
+          where: { runningProfileId, status: 'active' },
           include: { sessions: true },
         }),
         prisma.wellnessDaily.findMany({
-          where: { athleteProfileId: 'singleton', date: { gte: prevMondayStr, lte: todayStr } },
+          where: { athleteProfileId, date: { gte: prevMondayStr, lte: todayStr } },
           orderBy: { date: 'desc' },
           take: 90,
         }),
         prisma.athleteProfile.findUnique({
-          where: { id: 'singleton' },
+          where: { id: athleteProfileId },
           select: { recurringCrossTraining: true },
         }),
       ]);
@@ -191,7 +194,7 @@ export async function GET(request: NextRequest) {
     // -------------------------------------------------------------------------
     let targetMesocycles = await prisma.mesocyclePlan.findMany({
       where: {
-        athleteProfileId: 'singleton',
+        athleteProfileId,
         OR: [{ status: 'active' }, { status: 'completed' }],
       },
       include: {
@@ -209,7 +212,7 @@ export async function GET(request: NextRequest) {
 
     if (targetMesocycles.length === 0) {
       targetMesocycles = await prisma.mesocyclePlan.findMany({
-        where: { athleteProfileId: 'singleton' },
+        where: { athleteProfileId },
         include: {
           workoutDays: {
             include: {
@@ -226,7 +229,7 @@ export async function GET(request: NextRequest) {
 
     const recentCompletedWorkoutsDesc = await prisma.workoutExecution.findMany({
       where: {
-        athleteProfileId: 'singleton',
+        athleteProfileId,
         status: 'completed',
         date: { gte: oneYearAgoStr },
       },
@@ -289,14 +292,14 @@ export async function GET(request: NextRequest) {
     const [calendarEvents, completedCalendar, allCrossActivities] = await Promise.all([
       prisma.calendarEvent.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: { gte: sixWeeksAgoMondayStr, lte: sundayStr },
         },
         orderBy: { date: 'asc' },
       }),
       prisma.calendarEvent.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           status: 'completed',
           date: { gte: oneYearAgoStr },
         },
@@ -306,7 +309,7 @@ export async function GET(request: NextRequest) {
       }),
       prisma.crossTrainingActivity.findMany({
         where: {
-          athleteProfileId: 'singleton',
+          athleteProfileId,
           date: { gte: oneYearAgoStr },
         },
         orderBy: { date: 'desc' },

@@ -1,14 +1,27 @@
 import React, { ReactNode } from 'react';
 import Image from 'next/image';
 import Link from 'next/link';
+import { redirect } from 'next/navigation';
 import DesktopSidebar from '../components/DesktopSidebar';
 import BottomNav from '../components/BottomNav';
+import { resolveServerComponentTenant } from '@/lib/user-context';
 
-export default function MainLayout({ children }: { children: ReactNode }) {
+export const dynamic = 'force-dynamic';
+
+export default async function MainLayout({ children }: { children: ReactNode }) {
+  const tenant = await resolveServerComponentTenant();
+  if (!tenant) {
+    redirect('/login');
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
       {/* Desktop Sidebar (>= 1024px) */}
-      <DesktopSidebar />
+      <DesktopSidebar
+        userName={tenant.userName}
+        userEmail={tenant.userEmail}
+        userRole={tenant.userRole}
+      />
 
       {/* Mobile Top Header (< 1024px) */}
       <header className="lg:hidden sticky top-0 z-40 h-14 bg-slate-950/85 backdrop-blur-xl border-b border-slate-800/80 px-4 flex items-center justify-between">

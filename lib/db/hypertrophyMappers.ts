@@ -28,13 +28,15 @@ export async function saveMasterPlanToDb(
   scheduleBounds?: { startDate: string; endDate?: string }
 ) {
   return await prisma.$transaction(async (tx) => {
-    // Fetch recent swap suggestions & latest CoachBrain version
+    // Fetch recent swap suggestions & latest CoachBrain version scoped to this athlete
     const [swapHistory, latestBrain] = await Promise.all([
       tx.exerciseSwapSuggestion.findMany({
+        where: { athleteProfileId },
         orderBy: { createdAt: 'desc' },
         take: 60,
       }),
       tx.coachBrainEntry.findFirst({
+        where: { mesocyclePlan: { athleteProfileId } },
         orderBy: [{ version: 'desc' }, { createdAt: 'desc' }],
         select: { version: true },
       }),

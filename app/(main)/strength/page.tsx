@@ -1,6 +1,8 @@
 import { prisma } from '@/lib/prisma';
 import StrengthHubClient from '@/app/components/StrengthHubClient';
 import { AthleteProfile, MesocyclePlan } from '@prisma/client';
+import { redirect } from 'next/navigation';
+import { resolveServerComponentTenant } from '@/lib/user-context';
 
 export const dynamic = 'force-dynamic';
 
@@ -9,11 +11,16 @@ type ProfileWithMesocycles = AthleteProfile & {
 };
 
 export default async function StrengthPage() {
+  const tenant = await resolveServerComponentTenant();
+  if (!tenant) {
+    redirect('/login');
+  }
+
   let athleteProfile: ProfileWithMesocycles | null = null;
 
   try {
     athleteProfile = await prisma.athleteProfile.findUnique({
-      where: { id: 'singleton' },
+      where: { id: tenant.athleteProfileId },
       include: {
         mesocycles: {
           where: { status: 'active' },

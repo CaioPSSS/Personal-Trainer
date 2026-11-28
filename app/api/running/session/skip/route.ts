@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
@@ -17,8 +19,11 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'sessionId é obrigatório.' }, { status: 400 });
     }
 
-    const session = await prisma.runningSession.findUnique({
-      where: { id: sessionId },
+    const session = await prisma.runningSession.findFirst({
+      where: {
+        id: sessionId,
+        runningPlan: { runningProfileId: tenant.runningProfileId },
+      },
     });
 
     if (!session) {
@@ -33,6 +38,7 @@ export async function POST(req: NextRequest) {
     // Also update associated calendar event if exists
     await prisma.calendarEvent.updateMany({
       where: {
+        athleteProfileId: tenant.athleteProfileId,
         referenceId: sessionId,
         referenceModel: 'RunningSession',
       },

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { isAuthorized, unauthorizedResponse } from '@/lib/auth';
+import { unauthorizedResponse } from '@/lib/auth';
+import { resolveRequestTenant } from '@/lib/user-context';
 import { weekRangeOfISODate, shiftISODate } from '@/lib/dates';
 import { parseAvailableDayIndices } from '@/lib/scheduling/strength-scheduler';
 import {
@@ -12,7 +13,8 @@ import {
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
+  const tenant = await resolveRequestTenant(req);
+  if (!tenant) {
     return unauthorizedResponse();
   }
 
@@ -27,8 +29,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const event = await prisma.calendarEvent.findUnique({
-      where: { id: eventId },
+    const event = await prisma.calendarEvent.findFirst({
+      where: { id: eventId, athleteProfileId: tenant.athleteProfileId },
     });
 
     if (!event) {
