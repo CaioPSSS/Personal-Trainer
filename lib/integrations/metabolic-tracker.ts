@@ -27,7 +27,7 @@ export interface ActivitySyncPayload {
   bmrDeductedCalories?: number;
   activities?: SyncedActivityItem[];
   trainingType?: 'Musculação' | 'Corrida' | 'Híbrido' | 'Cross-Training' | 'Descanso' | string;
-  workoutTitle?: string;
+  workoutTitle?: string | null;
   durationMinutes?: number;
   sessionRpe?: number;
   sleepHours?: number | null;
@@ -39,6 +39,8 @@ export interface DailyNutritionData {
   date: string;
   caloriesConsumed: number | null;
   proteinConsumed: number | null;
+  carbsConsumed?: number | null;
+  fatConsumed?: number | null;
   currentCalorieTarget: number | null;
   dietGoal: 'loss' | 'maintenance' | 'gain' | string | null;
   weight: number | null;
@@ -46,11 +48,18 @@ export interface DailyNutritionData {
   stressLevel?: number | null;
   trainingType?: string | null;
   caloriesBurned?: number | null;
+  grossCaloriesBurned?: number | null;
+  netCaloriesBurned?: number | null;
+  bmrDeductedCalories?: number | null;
+  loggingMode?: string | null;
+  isEstimated?: boolean;
 }
 
 export interface SyncResult {
   success: boolean;
   offline?: boolean;
+  code?: 'USER_NOT_FOUND' | 'UNAUTHORIZED' | string;
+  statusCode?: number;
   error?: string;
   nutrition?: DailyNutritionData | null;
 }
@@ -315,10 +324,22 @@ export function getCandidateSyncSecrets(): string[] {
   return Array.from(new Set(candidates));
 }
 
+function normalizeSyncEmail(email: string | null | undefined): string | null {
+  if (typeof email !== 'string') return null;
+  const normalized = email.trim().toLowerCase();
+  return normalized.length > 0 ? normalized : null;
+}
+
+function toOptionalInt(value: number | null | undefined): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || !Number.isFinite(value)) return null;
+  return Math.round(value);
+}
+
 export async function getSyncConfig(options: MetabolicTrackerClientOptions = {}) {
   const athleteProfileId = options.athleteProfileId || 'singleton';
   let url: string | undefined;
-  let userEmail: string | null = options.userEmail ?? null;
+  let userEmail: string | null = normalizeSyncEmail(options.userEmail);
   const envUrl = process.env.METABOLIC_TRACKER_URL?.trim();
 
   if (envUrl) {
@@ -337,7 +358,7 @@ export async function getSyncConfig(options: MetabolicTrackerClientOptions = {})
       },
     });
     if (!userEmail && profile?.user?.email) {
-      userEmail = profile.user.email;
+      userEmail = normalizeSyncEmail(profile.user.email);
     }
     if (!url && profile?.metabolicTrackerUrl) {
       const dbCheck = validateMetabolicTrackerUrl(profile.metabolicTrackerUrl, options);
@@ -366,6 +387,7 @@ export async function fetchFromMetabolicTracker(
   options: MetabolicTrackerClientOptions = {}
 ): Promise<{ response: Response; url: string; userEmail: string | null }> {
   const { url, secrets, userEmail } = await getSyncConfig(options);
+  const normalizedEmail = normalizeSyncEmail(userEmail);
   const safeUrl = await assertSafeMetabolicUrl(url, options);
 
   if (secrets.length === 0) {
@@ -386,8 +408,8 @@ export async function fetchFromMetabolicTracker(
       headers.set('Authorization', `Bearer ${token}`);
       headers.set('x-source-app', 'Personal-Trainer');
       headers.set('x-sync-schema-version', '2');
-      if (userEmail) {
-        headers.set('x-user-email', userEmail);
+      if (normalizedEmail) {
+        headers.set('x-user-email', normalizedEmail);
       }
 
       const response = await fetch(`${safeUrl}${normalizedPath}`, {
@@ -401,14 +423,14 @@ export async function fetchFromMetabolicTracker(
 
       // Se autenticou (ou deu outro status que não seja 401), retorna imediatamente
       if (response.status !== 401) {
-        return { response, url: safeUrl, userEmail };
+        return { response, url: safeUrl, userEmail: normalizedEmail };
       }
     } finally {
       clearTimeout(timeoutId);
     }
   }
 
-  return { response: lastResponse!, url: safeUrl, userEmail };
+  return { response: lastResponse!, url: safeUrl, userEmail: normalizedEmail };
 }
 
 /**
@@ -422,14 +444,18 @@ export async function syncActivityToMetabolicTracker(
   const athleteProfileId = options.athleteProfileId || payload.athleteProfileId || 'singleton';
   try {
     const { userEmail } = await getSyncConfig({ ...options, athleteProfileId });
+    const resolvedEmail = normalizeSyncEmail(payload.userEmail) ?? normalizeSyncEmail(userEmail);
     const enrichedPayload: ActivitySyncPayload = {
+      ...payload,
       schemaVersion: 2,
       syncMode: 'replace_daily_total',
       sourceApp: 'Personal-Trainer',
       athleteProfileId,
-      ...(userEmail || payload.userEmail ? { userEmail: payload.userEmail ?? userEmail } : {}),
-      ...payload,
+      ...(resolvedEmail ? { userEmail: resolvedEmail } : {}),
     };
+    if (!resolvedEmail) {
+      delete enrichedPayload.userEmail;
+    }
 
     const { response } = await fetchFromMetabolicTracker(
       '/api/integrations/trainer/activity',
@@ -441,14 +467,29 @@ export async function syncActivityToMetabolicTracker(
         body: JSON.stringify(enrichedPayload),
       },
       4000,
-      { ...options, athleteProfileId, userEmail: enrichedPayload.userEmail ?? null }
+      { ...options, athleteProfileId, userEmail: resolvedEmail }
     );
 
     if (!response.ok) {
+      const errBody = await response.json().catch(() => null);
+      if (response.status === 404 && errBody?.error === 'USER_NOT_FOUND') {
+        const msg =
+          typeof errBody.message === 'string' && errBody.message.trim()
+            ? errBody.message.trim()
+            : 'Usuário não cadastrado no Rastreador Metabólico.';
+        console.warn(
+          `[MetabolicSync] Usuário não pareado no Rastreador Metabólico (404): ${resolvedEmail ?? 'sem e-mail'}`
+        );
+        return { success: false, code: 'USER_NOT_FOUND', statusCode: 404, error: msg };
+      }
+      if (response.status === 401) {
+        console.warn('[MetabolicSync] Falha de autenticação no Rastreador Metabólico (401).');
+        return { success: false, code: 'UNAUTHORIZED', statusCode: 401, error: 'HTTP 401' };
+      }
       console.warn(
         `[MetabolicSync] Falha no endpoint do Rastreador Metabólico (${response.status}): ${response.statusText}`
       );
-      return { success: false, error: `HTTP ${response.status}` };
+      return { success: false, statusCode: response.status, error: `HTTP ${response.status}` };
     }
 
     const data = await response.json();
@@ -460,24 +501,24 @@ export async function syncActivityToMetabolicTracker(
         await prisma.wellnessDaily.upsert({
           where: { athleteProfileId_date: { athleteProfileId, date: payload.date } },
           update: {
-            caloriesConsumed: n.caloriesConsumed,
-            proteinConsumed: n.proteinConsumed,
-            calorieTarget: n.currentCalorieTarget,
+            caloriesConsumed: toOptionalInt(n.caloriesConsumed),
+            proteinConsumed: toOptionalInt(n.proteinConsumed),
+            calorieTarget: toOptionalInt(n.currentCalorieTarget),
             dietGoal: n.dietGoal,
             bodyWeightKg: n.weight ?? undefined,
             sleepHours: n.sleepHours ?? undefined,
-            stressLevel: n.stressLevel ?? undefined,
+            stressLevel: toOptionalInt(n.stressLevel) ?? undefined,
           },
           create: {
             date: payload.date,
             athleteProfileId,
-            caloriesConsumed: n.caloriesConsumed,
-            proteinConsumed: n.proteinConsumed,
-            calorieTarget: n.currentCalorieTarget,
+            caloriesConsumed: toOptionalInt(n.caloriesConsumed),
+            proteinConsumed: toOptionalInt(n.proteinConsumed),
+            calorieTarget: toOptionalInt(n.currentCalorieTarget),
             dietGoal: n.dietGoal,
             bodyWeightKg: n.weight,
             sleepHours: n.sleepHours,
-            stressLevel: n.stressLevel,
+            stressLevel: toOptionalInt(n.stressLevel),
           },
         });
       } catch (cacheErr) {
@@ -564,7 +605,21 @@ export async function buildDailyActivityAggregate(
   const [workouts, runs, crossActivities, athleteWeightKg] = await Promise.all([
     prisma.workoutExecution.findMany({
       where: { athleteProfileId, date, status: 'completed' },
-      select: { id: true, caloriesBurned: true, durationMinutes: true, sessionRpe: true },
+      select: {
+        id: true,
+        caloriesBurned: true,
+        durationMinutes: true,
+        sessionRpe: true,
+        workoutDayTemplate: { select: { label: true } },
+        exerciseExecutions: {
+          select: {
+            setExecutions: {
+              where: { reps: { gt: 0 } },
+              select: { id: true },
+            },
+          },
+        },
+      },
     }),
     runningProfileId
       ? prisma.runningExecution.findMany({
@@ -601,23 +656,34 @@ export async function buildDailyActivityAggregate(
 
   for (const w of workouts) {
     kinds.push('strength');
-    titles.push('Musculação');
+    const strengthTitle = w.workoutDayTemplate?.label
+      ? `Musculação (${w.workoutDayTemplate.label})`
+      : 'Musculação';
+    titles.push(strengthTitle);
     const gross = Math.max(0, w.caloriesBurned ?? 0);
-    const min = w.durationMinutes ?? 0;
-    const resting = min > 0 ? Math.round(bmrPerMin * min) : 0;
+    const completedSets = (w.exerciseExecutions ?? []).reduce(
+      (sum, ex) => sum + (ex.setExecutions?.length ?? 0),
+      0
+    );
+    const rawMin = w.durationMinutes && w.durationMinutes > 0 ? w.durationMinutes : 60;
+    const activeMin =
+      completedSets > 0 ? Math.min(Math.max(10, rawMin), Math.max(8, completedSets * 3.75)) : rawMin;
+    const reportedMin =
+      w.durationMinutes && w.durationMinutes > 0 ? w.durationMinutes : Math.round(activeMin);
+    const resting = gross > 0 && activeMin > 0 ? Math.round(bmrPerMin * activeMin) : 0;
     const net = Math.max(0, gross - resting);
     grossCalories += gross;
     netCalories += net;
-    duration += min;
-    if (w.sessionRpe != null && min > 0) {
-      rpeWeighted += w.sessionRpe * min;
-      rpeWeight += min;
+    duration += reportedMin;
+    if (w.sessionRpe != null && reportedMin > 0) {
+      rpeWeighted += w.sessionRpe * reportedMin;
+      rpeWeight += reportedMin;
     }
     activities.push({
       id: w.id,
       kind: 'strength',
-      title: 'Musculação',
-      durationMinutes: min,
+      title: strengthTitle,
+      durationMinutes: reportedMin,
       grossCaloriesBurned: Math.round(gross),
       netCaloriesBurned: Math.round(net),
       caloriesSource: 'estimated',
@@ -629,9 +695,12 @@ export async function buildDailyActivityAggregate(
     const runTitle = `Corrida ${r.distanceKm.toFixed(1)} km`;
     titles.push(runTitle);
     const gross = Math.max(0, r.caloriesBurned ?? 0);
-    const min = Math.round(r.durationSeconds / 60);
-    const resting = min > 0 ? Math.round(bmrPerMin * min) : 0;
-    const net = Math.max(0, gross - resting);
+    const min =
+      r.durationSeconds > 0
+        ? Math.round(r.durationSeconds / 60)
+        : Math.max(1, Math.round(r.distanceKm * 6));
+    const resting = gross > 0 && min > 0 ? Math.round(bmrPerMin * min) : 0;
+    const net = gross > 0 ? Math.max(Math.round(gross * 0.85), gross - resting) : 0;
     grossCalories += gross;
     netCalories += net;
     duration += min;
@@ -655,8 +724,8 @@ export async function buildDailyActivityAggregate(
     const crossTitle = c.title || 'Cross-Training';
     titles.push(crossTitle);
     const gross = Math.max(0, c.caloriesBurned ?? 0);
-    const min = c.durationMinutes ?? 0;
-    const resting = min > 0 ? Math.round(bmrPerMin * min) : 0;
+    const min = c.durationMinutes && c.durationMinutes > 0 ? c.durationMinutes : 45;
+    const resting = gross > 0 && min > 0 ? Math.round(bmrPerMin * min) : 0;
     const net = Math.max(0, gross - resting);
     grossCalories += gross;
     netCalories += net;
@@ -736,6 +805,7 @@ export async function syncDayToMetabolicTracker(
             bmrDeductedCalories: 0,
             activities: [],
             trainingType: 'Descanso',
+            workoutTitle: null,
             ...recovery,
           },
           { athleteProfileId }
@@ -821,24 +891,24 @@ export async function fetchDailyNutrition(
       await prisma.wellnessDaily.upsert({
         where: { athleteProfileId_date: { athleteProfileId, date } },
         update: {
-          caloriesConsumed: n.caloriesConsumed,
-          proteinConsumed: n.proteinConsumed,
-          calorieTarget: n.currentCalorieTarget,
+          caloriesConsumed: toOptionalInt(n.caloriesConsumed),
+          proteinConsumed: toOptionalInt(n.proteinConsumed),
+          calorieTarget: toOptionalInt(n.currentCalorieTarget),
           dietGoal: n.dietGoal,
           bodyWeightKg: n.weight ?? undefined,
           sleepHours: n.sleepHours ?? undefined,
-          stressLevel: n.stressLevel ?? undefined,
+          stressLevel: toOptionalInt(n.stressLevel) ?? undefined,
         },
         create: {
           date,
           athleteProfileId,
-          caloriesConsumed: n.caloriesConsumed,
-          proteinConsumed: n.proteinConsumed,
-          calorieTarget: n.currentCalorieTarget,
+          caloriesConsumed: toOptionalInt(n.caloriesConsumed),
+          proteinConsumed: toOptionalInt(n.proteinConsumed),
+          calorieTarget: toOptionalInt(n.currentCalorieTarget),
           dietGoal: n.dietGoal,
           bodyWeightKg: n.weight,
           sleepHours: n.sleepHours,
-          stressLevel: n.stressLevel,
+          stressLevel: toOptionalInt(n.stressLevel),
         },
       });
       return n;
@@ -877,6 +947,8 @@ export async function reconcileEcosystemRange(
   syncedDaysCount: number;
   nutritionDaysImported: number;
   errors: string[];
+  errorCode?: string;
+  statusCode?: number;
 }> {
   if (!isISODate(startDate) || !isISODate(endDate)) {
     return {
@@ -889,6 +961,8 @@ export async function reconcileEcosystemRange(
   const errors: string[] = [];
   let nutritionDaysImported = 0;
   let syncedDaysCount = 0;
+  let errorCode: string | undefined;
+  let statusCode: number | undefined;
 
   const runningProfileId = await resolveRunningProfileIdForAthlete(athleteProfileId);
   const [workoutDays, runDays, crossDays, wellnessList, syncConfig] = await Promise.all([
@@ -937,72 +1011,88 @@ export async function reconcileEcosystemRange(
       date,
       {
         clearIfEmpty: true,
-        sleepHours: w?.sleepHours,
-        bodyWeightKg: w?.bodyWeightKg,
-        stressLevel: w?.stressLevel,
+        sleepHours: w?.sleepHours && w.sleepHours > 0 ? w.sleepHours : undefined,
+        bodyWeightKg: w?.bodyWeightKg && w.bodyWeightKg > 0 ? w.bodyWeightKg : undefined,
+        stressLevel: w?.stressLevel && w.stressLevel > 0 ? w.stressLevel : undefined,
       },
       athleteProfileId
     );
 
     if (result.success) {
       if (hasActivity) syncedDaysCount++;
+    } else if (result.code === 'USER_NOT_FOUND' || result.statusCode === 401) {
+      errorCode = result.code || 'UNAUTHORIZED';
+      statusCode = result.statusCode;
+      errors.push(result.error || `HTTP ${result.statusCode}`);
+      break;
     } else if (result.error) {
       errors.push(`${date}: ${result.error}`);
     }
   }
 
-  // 2. Pede ao Rastreador o bloco de nutrição do intervalo
-  try {
-    const emailQuery = syncConfig.userEmail
-      ? `&userEmail=${encodeURIComponent(syncConfig.userEmail)}`
-      : '';
-    const { response: res } = await fetchFromMetabolicTracker(
-      `/api/integrations/trainer/nutrition?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}${emailQuery}`,
-      { method: 'GET' },
-      5000,
-      { athleteProfileId, userEmail: syncConfig.userEmail }
-    );
+  // 2. Pede ao Rastreador o bloco de nutrição do intervalo (se o usuário está pareado/autenticado)
+  if (!errorCode) {
+    try {
+      const emailQuery = syncConfig.userEmail
+        ? `&userEmail=${encodeURIComponent(syncConfig.userEmail)}`
+        : '';
+      const { response: res } = await fetchFromMetabolicTracker(
+        `/api/integrations/trainer/nutrition?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}${emailQuery}`,
+        { method: 'GET' },
+        5000,
+        { athleteProfileId, userEmail: syncConfig.userEmail }
+      );
 
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.items)) {
-        for (const item of data.items as DailyNutritionData[]) {
-          await prisma.wellnessDaily.upsert({
-            where: { athleteProfileId_date: { athleteProfileId, date: item.date } },
-            update: {
-              caloriesConsumed: item.caloriesConsumed,
-              proteinConsumed: item.proteinConsumed,
-              calorieTarget: item.currentCalorieTarget,
-              dietGoal: item.dietGoal,
-              bodyWeightKg: item.weight ?? undefined,
-              sleepHours: item.sleepHours ?? undefined,
-              stressLevel: item.stressLevel ?? undefined,
-            },
-            create: {
-              date: item.date,
-              athleteProfileId,
-              caloriesConsumed: item.caloriesConsumed,
-              proteinConsumed: item.proteinConsumed,
-              calorieTarget: item.currentCalorieTarget,
-              dietGoal: item.dietGoal,
-              bodyWeightKg: item.weight,
-              sleepHours: item.sleepHours,
-              stressLevel: item.stressLevel,
-            },
-          });
-          nutritionDaysImported++;
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.items)) {
+          for (const item of data.items as DailyNutritionData[]) {
+            await prisma.wellnessDaily.upsert({
+              where: { athleteProfileId_date: { athleteProfileId, date: item.date } },
+              update: {
+                caloriesConsumed: toOptionalInt(item.caloriesConsumed),
+                proteinConsumed: toOptionalInt(item.proteinConsumed),
+                calorieTarget: toOptionalInt(item.currentCalorieTarget),
+                dietGoal: item.dietGoal,
+                bodyWeightKg: item.weight ?? undefined,
+                sleepHours: item.sleepHours ?? undefined,
+                stressLevel: toOptionalInt(item.stressLevel) ?? undefined,
+              },
+              create: {
+                date: item.date,
+                athleteProfileId,
+                caloriesConsumed: toOptionalInt(item.caloriesConsumed),
+                proteinConsumed: toOptionalInt(item.proteinConsumed),
+                calorieTarget: toOptionalInt(item.currentCalorieTarget),
+                dietGoal: item.dietGoal,
+                bodyWeightKg: item.weight,
+                sleepHours: item.sleepHours,
+                stressLevel: toOptionalInt(item.stressLevel),
+              },
+            });
+            nutritionDaysImported++;
+          }
+        }
+      } else {
+        const errBody = await res.json().catch(() => null);
+        if (res.status === 404 && errBody?.error === 'USER_NOT_FOUND') {
+          errorCode = 'USER_NOT_FOUND';
+          statusCode = 404;
+          errors.push(errBody.message || 'Usuário não cadastrado no Rastreador Metabólico.');
+        } else {
+          errors.push(`Nutrição: HTTP ${res.status}`);
         }
       }
-    } else {
-      errors.push(`Nutrição: HTTP ${res.status}`);
+    } catch (err) {
+      errors.push(`Falha ao importar nutrição: ${err instanceof Error ? err.message : String(err)}`);
     }
-  } catch (err) {
-    errors.push(`Falha ao importar nutrição: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   return {
     syncedDaysCount,
     nutritionDaysImported,
     errors,
+    ...(errorCode ? { errorCode } : {}),
+    ...(statusCode ? { statusCode } : {}),
   };
 }

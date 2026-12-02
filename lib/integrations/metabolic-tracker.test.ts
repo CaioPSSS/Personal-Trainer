@@ -241,3 +241,64 @@ test('Metabolic Tracker: fetchFromMetabolicTracker retries candidate secrets on 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('Metabolic Tracker: normalizes userEmail to lowercase and surfaces HTTP 404 USER_NOT_FOUND clearly', async () => {
+  let receivedHeaderEmail: string | string[] | undefined;
+  let receivedBodyEmail: unknown;
+
+  const server = http.createServer((req, res) => {
+    receivedHeaderEmail = req.headers['x-user-email'];
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+    });
+    req.on('end', () => {
+      const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      receivedBodyEmail = parsed['userEmail'];
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: 'USER_NOT_FOUND',
+          message: 'Usuário não cadastrado no Rastreador Metabólico.',
+        })
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  try {
+    await withMetabolicEnv(
+      {
+        METABOLIC_TRACKER_URL: `http://127.0.0.1:${port}`,
+        ECOSYSTEM_SYNC_SECRET: 'shared-secret',
+      },
+      async () => {
+        const result = await syncActivityToMetabolicTracker(
+          {
+            date: '2026-12-02',
+            caloriesBurned: 420,
+            grossCaloriesBurned: 420,
+            netCaloriesBurned: 350,
+            userEmail: '  Novo.Usuario@Example.COM  ',
+            trainingType: 'Musculação',
+            workoutTitle: 'Upper A',
+          },
+          { allowInsecureLocalhostForTest: true }
+        );
+
+        assert.strictEqual(receivedHeaderEmail, 'novo.usuario@example.com');
+        assert.strictEqual(receivedBodyEmail, 'novo.usuario@example.com');
+        assert.strictEqual(result.success, false);
+        assert.strictEqual(result.code, 'USER_NOT_FOUND');
+        assert.strictEqual(result.statusCode, 404);
+        assert.strictEqual(result.error, 'Usuário não cadastrado no Rastreador Metabólico.');
+        assert.strictEqual(result.offline, undefined);
+      }
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

@@ -102,27 +102,48 @@ export async function POST(request: NextRequest) {
     const action = body.action || 'reconcile';
 
     if (action === 'test_connection') {
-      const { url } = await getSyncConfig({ athleteProfileId, userEmail });
+      const { url, userEmail: resolvedEmail } = await getSyncConfig({ athleteProfileId, userEmail });
+      const testPath = resolvedEmail
+        ? `/api/integrations/trainer/test?userEmail=${encodeURIComponent(resolvedEmail)}`
+        : '/api/integrations/trainer/test';
 
       try {
         const { response: res } = await fetchFromMetabolicTracker(
-          '/api/integrations/trainer/test',
+          testPath,
           { method: 'GET' },
           3000,
-          { athleteProfileId, userEmail }
+          { athleteProfileId, userEmail: resolvedEmail }
         );
 
         if (res.ok) {
+          const payload = await res.json().catch(() => ({}));
           return NextResponse.json({
             success: true,
             status: 'connected',
+            schemaVersion: payload.schemaVersion ?? 2,
+            syncMode: payload.syncMode ?? 'replace_daily_total',
+            userEmail: resolvedEmail,
             url,
           });
+        }
+        if (res.status === 404) {
+          const errPayload = await res.json().catch(() => ({}));
+          if (errPayload?.error === 'USER_NOT_FOUND') {
+            return NextResponse.json({
+              success: false,
+              status: 'user_not_found',
+              statusCode: 404,
+              message: errPayload.message || 'Usuário não cadastrado no Rastreador Metabólico.',
+              userEmail: resolvedEmail,
+              url,
+            });
+          }
         }
         return NextResponse.json({
           success: false,
           status: res.status === 401 ? 'unauthorized' : 'error',
           statusCode: res.status,
+          userEmail: resolvedEmail,
           url,
         });
       } catch (connErr) {

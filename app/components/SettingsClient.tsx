@@ -245,7 +245,7 @@ export default function SettingsClient({
   // Metabolic Tracker integration state
   const [isTestingMetabolic, setIsTestingMetabolic] = useState(false);
   const [isReconcilingMetabolic, setIsReconcilingMetabolic] = useState(false);
-  const [metabolicStatus, setMetabolicStatus] = useState<'unknown' | 'connected' | 'offline'>('unknown');
+  const [metabolicStatus, setMetabolicStatus] = useState<'unknown' | 'connected' | 'unpaired' | 'offline'>('unknown');
   const [metabolicReconcileResult, setMetabolicReconcileResult] = useState<string | null>(null);
 
   const handleTestMetabolicConnection = async () => {
@@ -261,6 +261,12 @@ export default function SettingsClient({
       if (data.status === 'connected') {
         setMetabolicStatus('connected');
         success('Conexão estabelecida com sucesso com o Rastreador Metabólico!', 'Conectado');
+      } else if (data.status === 'user_not_found' || data.statusCode === 404) {
+        setMetabolicStatus('unpaired');
+        toastError(
+          `Servidor conectado, mas o e-mail ${data.userEmail || accountEmail || 'desta conta'} ainda não está cadastrado/ativo no Meu Rastreador Metabólico.`,
+          'Usuário Não Pareado (404)'
+        );
       } else if (data.status === 'unauthorized' || data.statusCode === 401) {
         setMetabolicStatus('offline');
         toastError(
@@ -290,10 +296,22 @@ export default function SettingsClient({
       });
       const data = await res.json();
       if (data.success && data.result) {
-        const { syncedDaysCount, nutritionDaysImported, errors = [] } = data.result;
-        if (errors.length > 0 && syncedDaysCount === 0 && nutritionDaysImported === 0) {
+        const { syncedDaysCount, nutritionDaysImported, errors = [], errorCode } = data.result;
+        const isUserNotFound =
+          errorCode === 'USER_NOT_FOUND' ||
+          errors.some((e: string) => e.includes('USER_NOT_FOUND') || e.includes('não cadastrado'));
+        if (isUserNotFound) {
+          setMetabolicStatus('unpaired');
+          toastError(
+            `Cadastre e conclua o setup do e-mail ${accountEmail || 'desta conta'} no Meu Rastreador Metabólico antes de sincronizar.`,
+            'Pareamento Pendente (404)'
+          );
+          setMetabolicReconcileResult(
+            `⚠️ Pareamento pendente: cadastre ${accountEmail || 'o mesmo e-mail'} no Rastreador Metabólico.`
+          );
+        } else if (errors.length > 0 && syncedDaysCount === 0 && nutritionDaysImported === 0) {
           setMetabolicStatus('offline');
-          const has401 = errors.some((e: string) => e.includes('401'));
+          const has401 = errorCode === 'UNAUTHORIZED' || errors.some((e: string) => e.includes('401'));
           toastError(
             has401
               ? 'Sincronização recusada (HTTP 401). Faça Redeploy no Vercel do Rastreador ou alinhe ECOSYSTEM_SYNC_SECRET.'
@@ -1424,6 +1442,8 @@ export default function SettingsClient({
                   className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
                     metabolicStatus === 'connected'
                       ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                      : metabolicStatus === 'unpaired'
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
                       : metabolicStatus === 'offline'
                       ? 'bg-rose-500/20 text-rose-300 border-rose-500/30'
                       : 'bg-slate-800 text-slate-400 border-slate-750'
@@ -1431,6 +1451,8 @@ export default function SettingsClient({
                 >
                   {metabolicStatus === 'connected'
                     ? 'Conectado'
+                    : metabolicStatus === 'unpaired'
+                    ? 'Pareamento Pendente'
                     : metabolicStatus === 'offline'
                     ? 'Offline'
                     : 'Pronto para Sincronizar'}
@@ -1489,8 +1511,16 @@ export default function SettingsClient({
           </div>
 
           {metabolicReconcileResult && (
-            <p className="text-[11px] text-emerald-400 font-mono bg-emerald-500/10 p-2.5 rounded-xl border border-emerald-500/20">
-              ✅ Último resultado: {metabolicReconcileResult}
+            <p
+              className={`text-[11px] font-mono p-2.5 rounded-xl border ${
+                metabolicReconcileResult.startsWith('⚠️')
+                  ? 'text-amber-300 bg-amber-500/10 border-amber-500/25'
+                  : 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20'
+              }`}
+            >
+              {metabolicReconcileResult.startsWith('⚠️')
+                ? metabolicReconcileResult
+                : `✅ Último resultado: ${metabolicReconcileResult}`}
             </p>
           )}
 
