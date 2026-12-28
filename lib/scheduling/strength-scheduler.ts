@@ -8,6 +8,7 @@ import {
   resolveISODate,
 } from '@/lib/dates';
 import { resolveCycleAnchorMonday } from './plan-dates';
+import { fetchPausedDateSet } from '@/lib/training-gaps/repository';
 
 /**
  * Returns Monday (start of week) at 00:00:00 UTC for a given date.
@@ -680,10 +681,11 @@ export async function rebalanceWeekSchedule(
 
   const fixedScheduleEvents = await enrichFixedEventsBatch(nonPlannedRaw);
 
-  // Filter available days: only days >= today can receive workouts
+  // Filter available days: only days >= today and NOT paused can receive workouts
+  const pausedDates = await fetchPausedDateSet(athleteProfileId, startStr, endStr);
   const forwardAvailableDays = availableDays.filter((dIdx) => {
     const dayDate = shiftISODate(startStr, dIdx);
-    return dayDate >= today;
+    return dayDate >= today && !pausedDates.has(dayDate);
   });
 
   if (plannedStrengthEvents.length === 0 || forwardAvailableDays.length === 0) {
@@ -837,12 +839,15 @@ export async function scheduleMesocycleWorkouts(
 
   const baseMondayStr = anchor.anchorMonday;
   const horizonEndISO = shiftISODate(baseMondayStr, numWeeks * 7);
-  const allHorizonEvents = await prisma.calendarEvent.findMany({
-    where: {
-      athleteProfileId,
-      date: { gte: baseMondayStr, lte: horizonEndISO },
-    },
-  });
+  const [allHorizonEvents, pausedDates] = await Promise.all([
+    prisma.calendarEvent.findMany({
+      where: {
+        athleteProfileId,
+        date: { gte: baseMondayStr, lte: horizonEndISO },
+      },
+    }),
+    fetchPausedDateSet(athleteProfileId, baseMondayStr, horizonEndISO),
+  ]);
 
   // Batch-enrich running sessionType and cross-training muscleGroups/RPE across the full horizon
   const enrichedHorizon = await enrichFixedEventsBatch(allHorizonEvents);
@@ -889,11 +894,18 @@ export async function scheduleMesocycleWorkouts(
     }));
 
     // For Week 1, restrict available days to the resolved allowed days (>= effectiveStartDate / >= today)
-    // so no Week 1 workouts are ever placed in the past and silently discarded.
-    const weekAvailableDays =
+    // and exclude any dates covered by active/future TrainingGaps (Decision 4 - 3A Full Pause).
+    const rawWeekAvailableDays =
       weekIndex === 0
         ? anchor.week1AllowedDayIndices
         : availableDays;
+    const weekAvailableDays = rawWeekAvailableDays.filter(
+      (dIdx) => !pausedDates.has(shiftISODate(weekStartStr, dIdx))
+    );
+
+    if (weekAvailableDays.length === 0) {
+      continue;
+    }
 
     const { assignment } = solveOptimalWeeklyStrengthDistribution({
       weekMonday: weekStartDate,
@@ -906,9 +918,9 @@ export async function scheduleMesocycleWorkouts(
       const sol = assignment[tIdx];
       const solDateStr = shiftISODate(weekStartStr, sol.dayIndex);
 
-      // STRICT FORWARD-ONLY RULE:
-      // Never schedule planned strength events in the past (< today)
-      if (solDateStr < today) {
+      // STRICT FORWARD-ONLY & PAUSE-RESPECTING RULE:
+      // Never schedule planned strength events in the past (< today) or inside a paused date
+      if (solDateStr < today || pausedDates.has(solDateStr)) {
         continue;
       }
 
@@ -1122,12 +1134,15 @@ export async function applyWorkoutTemplateSelectionAndRebalance(params: {
   const totalCountForWeek = Math.min(weeklyWorkoutsTarget, activePlan.workoutDays.length);
   const remainingCount = Math.max(0, totalCountForWeek - 1 - pastOrCompletedStrengthCount);
 
-  const forwardAvailableDays = availableDays.filter(
-    (d) => d !== targetDayIndex && shiftISODate(startStr, d) >= today
-  );
-  const allForwardDays = [0, 1, 2, 3, 4, 5, 6].filter(
-    (d) => d !== targetDayIndex && shiftISODate(startStr, d) >= today
-  );
+  const pausedDates = await fetchPausedDateSet(athleteProfileId, startStr, endStr);
+  const forwardAvailableDays = availableDays.filter((d) => {
+    const dayDate = shiftISODate(startStr, d);
+    return d !== targetDayIndex && dayDate >= today && !pausedDates.has(dayDate);
+  });
+  const allForwardDays = [0, 1, 2, 3, 4, 5, 6].filter((d) => {
+    const dayDate = shiftISODate(startStr, d);
+    return d !== targetDayIndex && dayDate >= today && !pausedDates.has(dayDate);
+  });
 
   let rebalancedCount = 0;
 

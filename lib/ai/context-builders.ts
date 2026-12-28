@@ -571,6 +571,124 @@ export function buildConcurrentRunningDigest(params: {
   };
 }
 
+export interface TrainingGapDigest {
+  hasActivePause: boolean;
+  hasActiveReturnRamp: boolean;
+  isPassiveFallback: boolean;
+  gapStartDate: string | null;
+  gapEndDate: string | null;
+  durationDays: number;
+  reasons: string[];
+  reasonsLabelPTBR: string | null;
+  severity: string | null;
+  symptomFreeConfirmed: boolean;
+  rampPhase: 0 | 1 | 2;
+  loadMultiplier: number;
+  setsMultiplier: number;
+  rpeCap: number | null;
+  runningPaceDecayPercent: number;
+  runningWeek1VolumeScale: number;
+  runningWeek2VolumeScale: number;
+  prohibitHighIntensityRunningWeek1: boolean;
+  untrustedNotes: string | null;
+  recentGapsCount: number;
+  recentGapsSummary: Array<{
+    startDate: string;
+    endDate: string;
+    durationDays: number;
+    reasonsLabelPTBR: string;
+    status: string;
+    excusedEventsCount: number;
+  }>;
+}
+
+/**
+ * Builds a structured digest of active/recent training gaps and the deterministic ReturnRamp state
+ * so AI coaches never misinterpret external breaks as poor adherence or double-discount volume.
+ */
+export function buildTrainingGapDigest(overview: {
+  activePause?: {
+    startDate: string;
+    endDate: string;
+    durationDays: number;
+    reasons: string[];
+    reasonsLabelPTBR: string;
+    severity: string | null;
+    symptomFreeConfirmed: boolean;
+    notes: string | null;
+  } | null;
+  activeReturnRamp?: {
+    isActive: boolean;
+    isPassiveFallback: boolean;
+    gapStartDate: string | null;
+    gapEndDate: string | null;
+    durationDays: number;
+    reasons: string[];
+    reasonsLabelPTBR: string;
+    severity: string | null;
+    symptomFreeConfirmed: boolean;
+    phase: 0 | 1 | 2;
+    loadMultiplier: number;
+    setsMultiplier: number;
+    rpeCap: number | null;
+    runningPaceDecayPercent: number;
+    runningWeek1VolumeScale: number;
+    runningWeek2VolumeScale: number;
+    prohibitHighIntensityRunningWeek1: boolean;
+    notes: string | null;
+  } | null;
+  recentGaps?: Array<{
+    startDate: string;
+    endDate: string;
+    durationDays: number;
+    reasonsLabelPTBR: string;
+    status: string;
+    excusedEventsCount: number;
+  }>;
+} | null | undefined): TrainingGapDigest | null {
+  if (!overview) return null;
+  const pause = overview.activePause ?? null;
+  const ramp = overview.activeReturnRamp ?? null;
+  const recent = overview.recentGaps ?? [];
+
+  if (!pause && !ramp?.isActive && recent.length === 0) {
+    return null;
+  }
+
+  return {
+    hasActivePause: Boolean(pause),
+    hasActiveReturnRamp: Boolean(ramp?.isActive),
+    isPassiveFallback: Boolean(ramp?.isPassiveFallback),
+    gapStartDate: ramp?.isActive ? ramp.gapStartDate : pause?.startDate ?? recent[0]?.startDate ?? null,
+    gapEndDate: ramp?.isActive ? ramp.gapEndDate : pause?.endDate ?? recent[0]?.endDate ?? null,
+    durationDays: ramp?.isActive ? ramp.durationDays : pause?.durationDays ?? recent[0]?.durationDays ?? 0,
+    reasons: ramp?.isActive ? ramp.reasons : pause?.reasons ?? [],
+    reasonsLabelPTBR: ramp?.isActive
+      ? ramp.reasonsLabelPTBR
+      : pause?.reasonsLabelPTBR ?? recent[0]?.reasonsLabelPTBR ?? null,
+    severity: ramp?.isActive ? ramp.severity : pause?.severity ?? null,
+    symptomFreeConfirmed: ramp?.isActive ? ramp.symptomFreeConfirmed : pause?.symptomFreeConfirmed ?? true,
+    rampPhase: ramp?.isActive ? ramp.phase : 0,
+    loadMultiplier: ramp?.isActive ? ramp.loadMultiplier : 1.0,
+    setsMultiplier: ramp?.isActive ? ramp.setsMultiplier : 1.0,
+    rpeCap: ramp?.isActive ? ramp.rpeCap : null,
+    runningPaceDecayPercent: ramp?.isActive ? ramp.runningPaceDecayPercent : 0,
+    runningWeek1VolumeScale: ramp?.isActive ? ramp.runningWeek1VolumeScale : 1.0,
+    runningWeek2VolumeScale: ramp?.isActive ? ramp.runningWeek2VolumeScale : 1.0,
+    prohibitHighIntensityRunningWeek1: Boolean(ramp?.isActive && ramp.prohibitHighIntensityRunningWeek1),
+    untrustedNotes: (ramp?.isActive ? ramp.notes : pause?.notes) ?? null,
+    recentGapsCount: recent.length,
+    recentGapsSummary: recent.slice(0, 5).map((g) => ({
+      startDate: g.startDate,
+      endDate: g.endDate,
+      durationDays: g.durationDays,
+      reasonsLabelPTBR: g.reasonsLabelPTBR,
+      status: g.status,
+      excusedEventsCount: g.excusedEventsCount,
+    })),
+  };
+}
+
 /**
  * Strips DB boilerplate from recent CrossTrainingActivity records.
  */

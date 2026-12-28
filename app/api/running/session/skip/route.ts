@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { unauthorizedResponse } from '@/lib/auth';
 import { resolveRequestTenant } from '@/lib/user-context';
+import { invalidateCalendarSyncCache } from '@/lib/scheduling/calendar-cache';
 
 export const dynamic = 'force-dynamic';
 
@@ -45,6 +46,7 @@ export async function POST(req: NextRequest) {
       data: { status: 'skipped' },
     });
 
+    invalidateCalendarSyncCache(tenant.athleteProfileId);
     return NextResponse.json({ success: true, session: updatedSession });
   } catch (error) {
     console.error('[Running Session Skip] Erro ao pular sessão:', error);

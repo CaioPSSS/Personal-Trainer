@@ -18,6 +18,11 @@ import {
 import { buildWellnessNutritionDigest } from '@/lib/ai/context-builders';
 import { generateStructuredOutput } from '@/lib/ai/openrouter';
 import { fetchHybridCoachingContext } from '@/lib/ai/hybrid-context';
+import { fetchPausedDateSet } from '@/lib/training-gaps/repository';
+import {
+  computeReturnAdjustedRunningPace,
+  sanitizeRunningPlanForReturnRamp,
+} from '@/lib/training-gaps/return-ramp';
 import {
   parseAvailableDayIndices,
   rebalanceWeekSchedule,
@@ -322,24 +327,30 @@ export async function POST(req: NextRequest) {
       ? (runningProfile.availableDays as string[])
       : null;
 
-    // 4. Calculate active plan adherence summary & extract recurring cross-training
+    // 4. Calculate active plan adherence summary (excluding excused pause sessions from denominator) & extract recurring cross-training
     let planAdherenceSummary = null;
     if (activePlan && activePlan.sessions.length > 0) {
       const totalPlannedSessions = activePlan.sessions.length;
       const completedSessions = activePlan.sessions.filter((s) => s.status === 'completed');
       const skippedSessions = activePlan.sessions.filter((s) => s.status === 'skipped');
-      const totalPlannedKm = activePlan.sessions.reduce((acc, s) => acc + (s.totalDistanceKm || 0), 0);
+      const excusedSessions = activePlan.sessions.filter((s) => s.status === 'excused');
+      const nonExcusedCount = Math.max(0, totalPlannedSessions - excusedSessions.length);
+      const totalPlannedKm = activePlan.sessions
+        .filter((s) => s.status !== 'excused')
+        .reduce((acc, s) => acc + (s.totalDistanceKm || 0), 0);
       const totalExecutedKm = completedSessions.reduce((acc, s) => {
         const execKm = s.executions.reduce((eAcc, e) => eAcc + e.distanceKm, 0);
         return acc + (execKm > 0 ? execKm : (s.totalDistanceKm || 0));
       }, 0);
 
-      const adherencePercentage = Math.round((completedSessions.length / totalPlannedSessions) * 100);
+      const adherencePercentage =
+        nonExcusedCount > 0 ? Math.round((completedSessions.length / nonExcusedCount) * 100) : 0;
 
       planAdherenceSummary = {
-        totalPlannedSessions,
+        totalPlannedSessions: nonExcusedCount,
         completedCount: completedSessions.length,
         skippedCount: skippedSessions.length,
+        excusedCount: excusedSessions.length,
         adherencePercentage,
         totalPlannedKm: Math.round(totalPlannedKm * 10) / 10,
         totalExecutedKm: Math.round(totalExecutedKm * 10) / 10,
@@ -351,6 +362,15 @@ export async function POST(req: NextRequest) {
         })),
       };
     }
+
+    const activeReturnRamp = hybridContext.returnRampState;
+    const returnAdjustedPace5kSec =
+      activeReturnRamp.isActive && activeReturnRamp.runningPaceDecayPercent > 0
+        ? computeReturnAdjustedRunningPace(
+            runningProfile.currentPace5kSec ?? 330,
+            activeReturnRamp.runningPaceDecayPercent
+          )
+        : null;
 
     const rawRecurring = athleteRecord?.recurringCrossTraining;
     const recurringCrossTraining = Array.isArray(rawRecurring)
@@ -404,6 +424,8 @@ export async function POST(req: NextRequest) {
       recurringCrossTraining,
       readinessSummary: hybridContext.readinessSummary,
       wellnessNutritionDigest: wellnessNutritionDigest.daysLogged > 0 ? wellnessNutritionDigest : null,
+      trainingGapDigest: hybridContext.trainingGapDigest,
+      returnAdjustedPace5kSec,
       targetMonth,
       targetYear,
     });
@@ -424,13 +446,28 @@ export async function POST(req: NextRequest) {
       semanticValidator: (plan) => validateRunningPlanSemantics(plan, weeklyRunsTarget),
     });
 
-    const output = generationResult.data;
+    const sanitizedRampResult = sanitizeRunningPlanForReturnRamp(
+      generationResult.data,
+      activeReturnRamp,
+      {
+        baselinePace5kSec: runningProfile.currentPace5kSec,
+        baselineWeeklyVolumeKm: runningProfile.weeklyVolumeKm,
+      }
+    );
+    const output = sanitizedRampResult.planOutput;
+
+    const pausedDatesInPlan = await fetchPausedDateSet(
+      athleteProfileId,
+      anchor.anchorMonday,
+      shiftISODate(anchor.anchorMonday, 35)
+    );
 
     // 6. Log AI run
     let aiRunLogId: string | null = null;
     try {
       const aiRunLog = await prisma.aiRunLog.create({
         data: {
+          athleteProfileId,
           runType: 'running_coach_monthly_plan',
           status: 'success',
           primaryModel: modelCascade[0] ?? RUNNING_COACH_DEFAULT_CASCADE[0],
@@ -441,6 +478,8 @@ export async function POST(req: NextRequest) {
           requestPayload: {
             targetMonth,
             targetYear,
+            returnRampApplied: activeReturnRamp.isActive,
+            sanitizedSessionsCount: sanitizedRampResult.modifiedSessionsCount,
           },
           responsePayload: output as unknown as Prisma.InputJsonValue,
         },
@@ -600,6 +639,9 @@ export async function POST(req: NextRequest) {
           continue;
         }
 
+        const isPausedDay = pausedDatesInPlan.has(scheduledDate);
+        const sessionStatus = isPausedDay ? 'excused' : 'planned';
+
         const createdSession = await tx.runningSession.create({
           data: {
             runningPlanId: plan.id,
@@ -614,7 +656,7 @@ export async function POST(req: NextRequest) {
             targetHrZone: session.targetHrZone,
             segments: session.segments as unknown as Prisma.InputJsonValue,
             notes: session.notes,
-            status: 'planned',
+            status: sessionStatus,
           },
         });
         createdSessions.push(createdSession);
@@ -627,7 +669,7 @@ export async function POST(req: NextRequest) {
             referenceId: createdSession.id,
             referenceModel: 'RunningSession',
             title: session.title,
-            status: 'planned',
+            status: sessionStatus,
             colorCode: '#10b981',
             sortOrder: 1,
           },

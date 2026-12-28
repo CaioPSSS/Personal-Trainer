@@ -180,7 +180,7 @@ export async function GET(request: NextRequest) {
         date: ev.date,
         summary,
         description: descLines.join('\n'),
-        status: (ev.status as 'planned' | 'completed' | 'skipped') || 'planned',
+        status: (ev.status as 'planned' | 'completed' | 'skipped' | 'excused') || 'planned',
       };
     });
 

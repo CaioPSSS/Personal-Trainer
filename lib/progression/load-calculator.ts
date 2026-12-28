@@ -23,6 +23,13 @@ export interface PreviousExercisePerformance {
   targetRpeMin: number;
   targetRpeMax: number;
   isDeload?: boolean;
+  returnRamp?: {
+    phase: 1 | 2;
+    loadMultiplier: number;
+    preGapMaxLoadKg?: number | null;
+    hasPostReturnExecution?: boolean;
+    reasonLabel?: string;
+  } | null;
   completedSets: CompletedSet[];
 }
 
@@ -31,7 +38,7 @@ export interface LoadProgressionResult {
   previousMaxLoadKg: number;
   progressionReason: string;
   deltaKg: number;
-  action: 'increment' | 'maintain' | 'micro_adjust' | 'deload';
+  action: 'increment' | 'maintain' | 'micro_adjust' | 'deload' | 'return_ramp';
 }
 
 export interface ExercisePreviousPerformanceData {
@@ -40,7 +47,7 @@ export interface ExercisePreviousPerformanceData {
   deltaKg: number;
   lastReps: number;
   lastRpe: number | null;
-  action: 'increment' | 'maintain' | 'micro_adjust' | 'deload';
+  action: 'increment' | 'maintain' | 'micro_adjust' | 'deload' | 'return_ramp';
   reason: string;
   progressionReason?: string;
 }
@@ -235,6 +242,72 @@ export function calculateProgressiveOverload(perf: PreviousExercisePerformance):
   }, setsWithLoad[0]);
 
   const previousMaxLoadKg = roundToHalfKg(topSet.loadKg);
+  const reps = topSet.reps;
+  const effectiveRpe =
+    typeof topSet.rpe === 'number' && !isNaN(topSet.rpe) && topSet.rpe > 0
+      ? topSet.rpe
+      : (targetRpeMax ?? 8.0);
+  const hasAnyFailure = validSets.some((s) => s.isFailure === true);
+
+  // Active Return Ramp (with anti-double-discount against isDeload and anti-regression from Phase 1 -> Phase 2)
+  if (perf.returnRamp) {
+    const effectiveMult = Math.min(
+      perf.isDeload ? 0.85 : 1.0,
+      Math.max(0.5, Math.min(1.0, perf.returnRamp.loadMultiplier))
+    );
+    const pctReduction = Math.round((1 - effectiveMult) * 100);
+    const label = perf.returnRamp.reasonLabel || `Rampa Fase ${perf.returnRamp.phase}`;
+
+    if (perf.returnRamp.hasPostReturnExecution) {
+      const preGapLoad =
+        perf.returnRamp.preGapMaxLoadKg && perf.returnRamp.preGapMaxLoadKg > 0
+          ? roundToHalfKg(perf.returnRamp.preGapMaxLoadKg)
+          : null;
+
+      if (hasAnyFailure || effectiveRpe >= 9.0 || reps < targetRepMin) {
+        return {
+          suggestedLoadKg: previousMaxLoadKg,
+          previousMaxLoadKg,
+          deltaKg: 0,
+          action: 'return_ramp',
+          progressionReason: `${label}: esforço elevado na sessão anterior de retorno. Mantendo ${previousMaxLoadKg} kg para consolidar antes de avançar.`,
+        };
+      }
+
+      if (preGapLoad !== null) {
+        const targetRampLoad = Math.max(0.5, roundToHalfKg(preGapLoad * effectiveMult));
+        const suggestedLoadKg = Math.max(previousMaxLoadKg, targetRampLoad);
+        const deltaKg = roundToHalfKg(suggestedLoadKg - previousMaxLoadKg);
+        return {
+          suggestedLoadKg,
+          previousMaxLoadKg,
+          deltaKg,
+          action: 'return_ramp',
+          progressionReason: `${label}: progressão ancorada no pré-hiato (${preGapLoad} kg × ${Math.round(effectiveMult * 100)}% → ${suggestedLoadKg} kg).`,
+        };
+      }
+
+      // Exercise was debuted after returning (no pre-gap baseline): hold weight safely without re-cutting it
+      return {
+        suggestedLoadKg: previousMaxLoadKg,
+        previousMaxLoadKg,
+        deltaKg: 0,
+        action: 'return_ramp',
+        progressionReason: `${label}: exercício iniciado no retorno. Mantendo ${previousMaxLoadKg} kg com execução limpa e RPE controlado.`,
+      };
+    }
+
+    // First post-gap exposure: apply multiplier once to the pre-gap working load
+    const rampedLoadKg = Math.max(0.5, roundToHalfKg(previousMaxLoadKg * effectiveMult));
+    const deltaKg = roundToHalfKg(rampedLoadKg - previousMaxLoadKg);
+    return {
+      suggestedLoadKg: rampedLoadKg,
+      previousMaxLoadKg,
+      deltaKg,
+      action: 'return_ramp',
+      progressionReason: `${label}: ajuste protetor de -${pctReduction}% (${previousMaxLoadKg} kg → ${rampedLoadKg} kg) para readaptação neuromuscular sem DMT severa.`,
+    };
+  }
 
   // Active Deload Week: reduce working load (~15%) rounded to nearest 0.5kg plate increment
   if (perf.isDeload) {
@@ -248,14 +321,6 @@ export function calculateProgressiveOverload(perf: PreviousExercisePerformance):
       progressionReason: `Semana de Deload ativa: redução de ~15% na carga (${previousMaxLoadKg} kg → ${deloadLoadKg} kg) para recuperação neuromuscular.`,
     };
   }
-
-  const reps = topSet.reps;
-  const effectiveRpe =
-    typeof topSet.rpe === 'number' && !isNaN(topSet.rpe) && topSet.rpe > 0
-      ? topSet.rpe
-      : (targetRpeMax ?? 8.0);
-
-  const hasAnyFailure = validSets.some((s) => s.isFailure === true);
 
   // Guard against severe multi-set rep drop-off even when the first top set hit targetMax
   const workingSets = setsWithLoad.filter((s) => s.loadKg >= topSet.loadKg * 0.85);

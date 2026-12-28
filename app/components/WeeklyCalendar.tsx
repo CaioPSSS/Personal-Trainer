@@ -16,6 +16,7 @@ import {
   Sparkles,
   ArrowLeftRight,
   X,
+  Plane,
 } from 'lucide-react';
 import { useToast } from './ToastProvider';
 import SkipWorkoutDialog from './SkipWorkoutDialog';
@@ -24,6 +25,8 @@ import CrossTrainingModal from './CrossTrainingModal';
 import RecurringCrossTrainingModal from './RecurringCrossTrainingModal';
 import LinkRunningSessionModal from './LinkRunningSessionModal';
 import RunningDebriefModal from './RunningDebriefModal';
+import { TrainingGapModal } from './TrainingGapBanner';
+import { getLocalISODate } from '@/lib/dateUtils';
 import { HrZoneDef } from '@/lib/running/performance-evaluator';
 
 export interface CalendarEventDTO {
@@ -123,6 +126,7 @@ export default function WeeklyCalendar({ onToggleMonthly, isMonthlyOpen }: Weekl
   // Cross-training modal state
   const [isCrossModalOpen, setIsCrossModalOpen] = useState(false);
   const [isRecurringModalOpen, setIsRecurringModalOpen] = useState(false);
+  const [isPauseModalOpen, setIsPauseModalOpen] = useState(false);
 
   // Running session link modal state
   const [linkTarget, setLinkTarget] = useState<{
@@ -155,7 +159,7 @@ export default function WeeklyCalendar({ onToggleMonthly, isMonthlyOpen }: Weekl
     }>
   >([]);
 
-  const todayStr = formatDateISO(new Date());
+  const todayStr = getLocalISODate();
 
   // Generate 7 days for current week
   const weekDays = Array.from({ length: 7 }, (_, i) => {
@@ -718,6 +722,16 @@ export default function WeeklyCalendar({ onToggleMonthly, isMonthlyOpen }: Weekl
 
           <button
             type="button"
+            onClick={() => setIsPauseModalOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-sky-500/10 border border-sky-500/30 text-sky-300 hover:bg-sky-500/20 hover:border-sky-400 transition cursor-pointer"
+            title="Programar pausa, férias, viagem ou doença para abonar treinos e congelar sequência"
+          >
+            <Plane className="w-3.5 h-3.5 text-sky-400" />
+            <span>Pausar / Viagem</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setIsCrossModalOpen(true)}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-amber-500/10 border border-amber-500/30 text-amber-300 hover:bg-amber-500/20 hover:border-amber-400 transition"
           >
@@ -815,6 +829,7 @@ export default function WeeklyCalendar({ onToggleMonthly, isMonthlyOpen }: Weekl
                     const SportIcon = visuals.icon;
                     const isCompleted = event.status === 'completed';
                     const isSkipped = event.status === 'skipped';
+                    const isExcused = event.status === 'excused';
                     const isPlanned = event.status === 'planned';
 
                     return (
@@ -833,11 +848,13 @@ export default function WeeklyCalendar({ onToggleMonthly, isMonthlyOpen }: Weekl
                         className={`group relative rounded-xl border p-2.5 text-xs transition-all duration-200 select-none ${
                           isPlanned ? 'cursor-grab active:cursor-grabbing border-dashed' : ''
                         } ${
-                          isSkipped
-                            ? 'opacity-30 line-through grayscale border-slate-800 bg-slate-900/40'
-                            : isCompleted
-                              ? 'opacity-100 border-solid ' + visuals.colorClass
-                              : visuals.colorClass
+                          isExcused
+                            ? 'opacity-65 border-dashed border-sky-500/30 bg-sky-950/20'
+                            : isSkipped
+                              ? 'opacity-30 line-through grayscale border-slate-800 bg-slate-900/40'
+                              : isCompleted
+                                ? 'opacity-100 border-solid ' + visuals.colorClass
+                                : visuals.colorClass
                         } ${draggingEventId === event.id ? 'opacity-40 scale-95' : ''}`}
                       >
                         {/* Event Content */}
@@ -871,6 +888,11 @@ export default function WeeklyCalendar({ onToggleMonthly, isMonthlyOpen }: Weekl
                           </div>
 
                           <div className="flex items-center gap-1">
+                            {isExcused && (
+                              <span className="px-1.5 py-0.5 rounded-md font-semibold text-[10px] bg-sky-500/15 text-sky-300 border border-sky-500/25">
+                                Em Pausa
+                              </span>
+                            )}
                             {isCompleted && (
                               <div className="flex items-center gap-1.5">
                                 <span className="flex items-center gap-0.5 text-emerald-400 font-semibold">
@@ -1188,6 +1210,20 @@ export default function WeeklyCalendar({ onToggleMonthly, isMonthlyOpen }: Weekl
         isOpen={isCrossModalOpen}
         onClose={() => setIsCrossModalOpen(false)}
         onSuccess={refreshCalendar}
+      />
+
+      {/* Preventive Pause / Travel Modal (Decision 4 - 3A Full Pause) */}
+      <TrainingGapModal
+        isOpen={isPauseModalOpen}
+        mode="active_pause"
+        today={todayStr}
+        initialStartDate={todayStr}
+        initialEndDate={todayStr}
+        initialReasons={['travel']}
+        onClose={() => setIsPauseModalOpen(false)}
+        onSaved={() => {
+          refreshCalendar();
+        }}
       />
 
       {/* Recurring Cross-Training Modal */}

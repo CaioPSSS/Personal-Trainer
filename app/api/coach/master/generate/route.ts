@@ -237,13 +237,21 @@ export async function POST(request: NextRequest) {
       const permanentNotes = exerciseSubstitutionSummary.permanentSwaps.map(
         (s) => `Respeitar substituição permanente: usar "${s.replacementExercise}" em vez de "${s.originalExercise}"`
       );
+      const gapNotes = hybridContext.trainingGapDigest
+        ? [
+            `Pausa recente registrada (${hybridContext.trainingGapDigest.reasonsLabelPTBR ?? 'Pausa'}, ${hybridContext.trainingGapDigest.durationDays} dias). Preservar prescricoes normais nos templates permanentes — a Rampa Deterministica ajustara carga/series/RPE automaticamente nas Fases 1 e 2.`,
+          ]
+        : [];
       analystData = {
-        executiveSummary:
-          'Baseline phase. Sem histórico suficiente para análise estatística; projetar bloco inicial de hipertrofia com alto SFR baseado no perfil do atleta, corrida concorrente e recuperação.',
+        executiveSummary: hybridContext.trainingGapDigest
+          ? `Baseline/Retorno pos-pausa (${hybridContext.trainingGapDigest.reasonsLabelPTBR ?? 'Pausa'}, ${hybridContext.trainingGapDigest.durationDays} dias). Projetar bloco de hipertrofia com alto SFR e volume estacionario normal (a Rampa de Retorno deterministica cuidara das reducoes temporarias).`
+          : 'Baseline phase. Sem histórico suficiente para análise estatística; projetar bloco inicial de hipertrofia com alto SFR baseado no perfil do atleta, corrida concorrente e recuperação.',
         exercisePerformance: [],
         progressionSignals: {
           progressionCompliance: 'moderate',
-          keyBottlenecks: ['N/A - Fase inicial (Baseline)'],
+          keyBottlenecks: hybridContext.trainingGapDigest
+            ? [`Interrupção externa (${hybridContext.trainingGapDigest.reasonsLabelPTBR ?? 'Pausa'}) — não penalizar aderência.`]
+            : ['N/A - Fase inicial (Baseline)'],
           recoveryConstraints: ['N/A - Fase inicial (Baseline)'],
         },
         recommendationsForMaster: [
@@ -251,6 +259,7 @@ export async function POST(request: NextRequest) {
           'Priorizar exercícios de alto SFR e estabilidade mecânica',
           'Calibrar volume conforme perfil, sono, dieta e carga concorrente de corrida/CrossFit',
           ...permanentNotes,
+          ...gapNotes,
         ],
       };
     } else {
@@ -266,6 +275,7 @@ export async function POST(request: NextRequest) {
         crossTrainingSummary:
           compactCrossTraining.length > 0 ? compactCrossTraining : hybridContext.crossTrainingSummary,
         readinessSummary: hybridContext.readinessSummary,
+        trainingGapDigest: hybridContext.trainingGapDigest,
         exerciseSubstitutionSummary,
       });
 
@@ -330,6 +340,7 @@ export async function POST(request: NextRequest) {
         compactCrossTraining.length > 0 ? compactCrossTraining : hybridContext.crossTrainingSummary,
       runningSummary: hybridContext.runningSummary,
       readinessSummary: hybridContext.readinessSummary,
+      trainingGapDigest: hybridContext.trainingGapDigest,
       isBaselinePhase,
       exerciseSubstitutionSummary,
     });

@@ -4,10 +4,10 @@
 This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` before writing any code. Heed deprecation notices.
 <!-- END:nextjs-agent-rules -->
 
-## Development State (2026-11-28)
+## Development State (2026-12-28)
 
 ### Current Milestone
-- Multi-User Isolation, Calorie Engine Calibration & Metabolic Sync v2: Email + scrypt password authentication (`AppUser` owner/member), lossless migration of legacy `'singleton'` data to the Owner account, isolated `cuid()` profiles/Strava/AI context per user, calibrated strength/CrossFit/running `gross` + `net` calorie engines, same-day multi-template workout preservation, and idempotent Sync v2 (`replace_daily_total` + `x-user-email`).
+- Multi-Sport Training Gaps, Travel/Pause & Deterministic Return Ramp: `TrainingGap` model + `ScheduleStatus.excused` migration (`20261228000000_training_gaps_and_return_ramp`), hybrid 1C welcome-back detector (>= 7d) + preventive `"Pausar / Viagem"` modal, pure `ReturnRamp` engine governing strength load/sets/RPE caps (with anti-regression Phase 1 → Phase 2 & `Math.min` anti-double-discount vs `isDeload`), readiness score ACWR/illness overrides, Streak Freeze across excused days, `.ics` omission & scheduler blocking on active pauses, Strategy B gap-aware AI periodization across all 4 coaches + `sanitizeRunningPlanForReturnRamp`, and unified `currentWeek` calculation between Home and `/strength`.
 
 ### Implemented & Hardened Systems
 1. **Database Schema & Migrations (`prisma/`)**:
@@ -35,4 +35,4 @@ This version has breaking changes — APIs, conventions, and file structure may 
 - Schema offline check: `npx prisma validate` & `npx prisma generate` (with localhost placeholder Postgres URLs) -> exit 0.
 - Typecheck: `npx tsc --noEmit` -> 0 errors.
 - Linter: `npm run lint` -> 0 errors / 0 warnings.
-- Unit tests: `npx tsx --test` -> 130/130 tests passing.
+- Unit tests: `npx tsx --test` -> 140/140 tests passing.

@@ -30,6 +30,7 @@ import CrossTrainingModal from './CrossTrainingModal';
 import AdherenceChart from './charts/AdherenceChart';
 import OnboardingForm, { AthleteProfileFormState } from './OnboardingForm';
 import CycleRenewalPrompt from './CycleRenewalPrompt';
+import TrainingGapBanner from './TrainingGapBanner';
 import { AthleteProfile, MesocyclePlan } from '@prisma/client';
 import { useRouter } from 'next/navigation';
 import type { DailyReadinessResult, WeeklyReviewSummary } from '@/lib/analytics/readiness-score';
@@ -67,6 +68,7 @@ export default function ExecutiveDashboard({
   const [analytics, setAnalytics] = useState<{
     streak?: number;
     recordStreak?: number;
+    streakProtectedByGap?: boolean;
     weeklyVolume?: {
       strength?: { completedSets: number; targetSets: number };
       running?: { completedKm: number; targetKm: number };
@@ -77,7 +79,9 @@ export default function ExecutiveDashboard({
       completedCount: number;
       plannedCount: number;
       skippedCount: number;
+      excusedCount?: number;
       percentage: number;
+      isPausedWeek?: boolean;
     }>;
     readiness?: DailyReadinessResult;
     weeklyReview?: WeeklyReviewSummary;
@@ -287,6 +291,15 @@ export default function ExecutiveDashboard({
           </button>
         </div>
       </div>
+
+      {/* Training Gap / Welcome Back / Active Return Ramp Banner */}
+      <TrainingGapBanner
+        scope="all"
+        onUpdated={() => {
+          handleRefreshCalendar();
+          router.refresh();
+        }}
+      />
 
       {/* Automatic Cycle Completion / End Renewal Suggestion */}
       <CycleRenewalPrompt
@@ -527,6 +540,7 @@ export default function ExecutiveDashboard({
           <StreakCounter
             currentStreak={analytics?.streak}
             recordStreak={analytics?.recordStreak}
+            isProtectedByGap={analytics?.streakProtectedByGap}
           />
         </div>
       </div>

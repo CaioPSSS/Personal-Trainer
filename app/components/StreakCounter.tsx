@@ -6,6 +6,7 @@ import { Flame, Trophy, Award, Sparkles } from 'lucide-react';
 interface StreakCounterProps {
   currentStreak?: number;
   recordStreak?: number;
+  isProtectedByGap?: boolean;
 }
 
 interface MilestoneInfo {
@@ -60,11 +61,13 @@ function getMilestoneInfo(streak: number): MilestoneInfo {
 export default function StreakCounter({
   currentStreak: propStreak,
   recordStreak: propRecordStreak,
+  isProtectedByGap: propProtectedByGap,
 }: StreakCounterProps) {
   // When props are provided, use them directly (no state mirror needed).
   // Otherwise, fetch streak & recordStreak asynchronously.
   const [fetchedStreak, setFetchedStreak] = useState<number | null>(null);
   const [fetchedRecordStreak, setFetchedRecordStreak] = useState<number | null>(null);
+  const [fetchedProtected, setFetchedProtected] = useState<boolean>(false);
   const [loading, setLoading] = useState(
     propStreak === undefined && propRecordStreak === undefined
   );
@@ -78,6 +81,7 @@ export default function StreakCounter({
         if (!active || !json) return;
         if (typeof json.streak === 'number') setFetchedStreak(json.streak);
         if (typeof json.recordStreak === 'number') setFetchedRecordStreak(json.recordStreak);
+        if (typeof json.streakProtectedByGap === 'boolean') setFetchedProtected(json.streakProtectedByGap);
       })
       .catch((err) => console.error('[StreakCounter]', err))
       .finally(() => {
@@ -91,7 +95,14 @@ export default function StreakCounter({
   // Derive final streak & record values without any state-in-effect
   const streak = propStreak ?? fetchedStreak ?? 0;
   const bestStreak = Math.max(streak, propRecordStreak ?? fetchedRecordStreak ?? 0);
-  const milestone = getMilestoneInfo(streak);
+  const isProtectedByGap = propProtectedByGap ?? fetchedProtected;
+  const milestone = isProtectedByGap && streak > 0
+    ? {
+        label: '❄️ Sequência Protegida',
+        badgeClass: 'bg-sky-500/20 border-sky-400/40 text-sky-200 shadow-sky-500/10',
+        description: 'Pausa abonada protegeu sua sequência anterior! Retome com segurança.',
+      }
+    : getMilestoneInfo(streak);
   const isHighStreak = streak >= 7;
 
   if (loading) {

@@ -2,6 +2,7 @@ import { prisma } from '@/lib/prisma';
 import { Prisma } from '@prisma/client';
 import { todayISO, shiftISODate, dayOfWeekName, isISODate } from '@/lib/dates';
 import { calculateCrossTrainingCalories, resolveAthleteWeightKg } from '@/lib/calories';
+import { fetchPausedDateSet } from '@/lib/training-gaps/repository';
 
 export interface RecurringCrossTrainingRule {
   id: string;
@@ -259,8 +260,11 @@ export async function syncPlannedCrossTraining(
   // Map of existing and overridden event slots
   const existingSet = buildOccupiedScheduleSlots(existingEvents);
 
-  // Pre-fetch weight for calorie calculation
-  const athleteWeightKg = await resolveAthleteWeightKg(athleteProfileId, today);
+  // Pre-fetch weight for calorie calculation and paused dates (Decision 4 - 3A Full Pause)
+  const [athleteWeightKg, pausedDates] = await Promise.all([
+    resolveAthleteWeightKg(athleteProfileId, today),
+    fetchPausedDateSet(athleteProfileId, today, maxHorizonDate),
+  ]);
 
   // 3. Project recurring workouts forward across each day and persist atomically
   const toCreate: Array<{
@@ -276,7 +280,7 @@ export async function syncPlannedCrossTraining(
 
   for (let offset = 0; offset <= horizonDays; offset++) {
     const targetDate = shiftISODate(today, offset);
-    if (targetDate < today) continue;
+    if (targetDate < today || pausedDates.has(targetDate)) continue;
 
     const weekday = dayOfWeekName(targetDate);
 

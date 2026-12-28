@@ -7,11 +7,9 @@ import { syncPlannedCalendarEvents } from '@/lib/scheduling/strength-scheduler';
 import { syncPlannedCrossTraining } from '@/lib/scheduling/cross-training-scheduler';
 import { dayOfWeekName, todayISO } from '@/lib/dates';
 import { syncDayToMetabolicTracker } from '@/lib/integrations/metabolic-tracker';
+import { invalidateCalendarSyncCache, shouldSyncCalendar } from '@/lib/scheduling/calendar-cache';
 
 export const dynamic = 'force-dynamic';
-
-const CALENDAR_SYNC_TTL_MS = 15_000;
-const lastSyncByAthlete = new Map<string, number>();
 
 export async function GET(req: NextRequest) {
   const tenant = await resolveRequestTenant(req);
@@ -23,11 +21,8 @@ export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const forceSync = searchParams.get('forceSync') === '1';
-    const nowMs = Date.now();
-    const lastSyncMs = lastSyncByAthlete.get(athleteProfileId) ?? 0;
 
-    if (forceSync || nowMs - lastSyncMs >= CALENDAR_SYNC_TTL_MS) {
-      lastSyncByAthlete.set(athleteProfileId, nowMs);
+    if (shouldSyncCalendar(athleteProfileId, forceSync)) {
       await Promise.allSettled([
         syncPlannedCalendarEvents(athleteProfileId),
         syncPlannedCrossTraining(athleteProfileId),
@@ -124,12 +119,57 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const allowedStatuses = ['planned', 'completed', 'skipped'] as const;
+    const allowedStatuses = ['planned', 'completed', 'skipped', 'excused'] as const;
     if (!allowedStatuses.includes(status)) {
       return NextResponse.json(
-        { error: 'Status inválido. Use planned, completed ou skipped.' },
+        { error: 'Status inválido. Use planned, completed, skipped ou excused.' },
         { status: 400 }
       );
+    }
+
+    // Security: validate tenant ownership of referenceId when provided
+    if (referenceId && referenceModel) {
+      if (referenceModel === 'RunningSession') {
+        const owned = await prisma.runningSession.findFirst({
+          where: { id: referenceId, runningPlan: { runningProfileId: tenant.runningProfileId } },
+          select: { id: true },
+        });
+        if (!owned) {
+          return NextResponse.json({ error: 'Sessão de corrida referenciada não pertence ao usuário.' }, { status: 403 });
+        }
+      } else if (referenceModel === 'RunningExecution') {
+        const owned = await prisma.runningExecution.findFirst({
+          where: { id: referenceId, runningProfileId: tenant.runningProfileId },
+          select: { id: true },
+        });
+        if (!owned) {
+          return NextResponse.json({ error: 'Execução de corrida referenciada não pertence ao usuário.' }, { status: 403 });
+        }
+      } else if (referenceModel === 'CrossTrainingActivity') {
+        const owned = await prisma.crossTrainingActivity.findFirst({
+          where: { id: referenceId, athleteProfileId },
+          select: { id: true },
+        });
+        if (!owned) {
+          return NextResponse.json({ error: 'Atividade de cross-training referenciada não pertence ao usuário.' }, { status: 403 });
+        }
+      } else if (referenceModel === 'WorkoutExecution') {
+        const owned = await prisma.workoutExecution.findFirst({
+          where: { id: referenceId, athleteProfileId },
+          select: { id: true },
+        });
+        if (!owned) {
+          return NextResponse.json({ error: 'Execução de treino referenciada não pertence ao usuário.' }, { status: 403 });
+        }
+      } else if (referenceModel === 'WorkoutDayTemplate') {
+        const owned = await prisma.workoutDayTemplate.findFirst({
+          where: { id: referenceId, mesocyclePlan: { athleteProfileId } },
+          select: { id: true },
+        });
+        if (!owned) {
+          return NextResponse.json({ error: 'Template de treino referenciado não pertence ao usuário.' }, { status: 403 });
+        }
+      }
     }
 
     // Regra de Ouro: Proíbe criar treinos planejados em datas passadas
@@ -154,7 +194,7 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    lastSyncByAthlete.delete(athleteProfileId);
+    invalidateCalendarSyncCache(athleteProfileId);
     return NextResponse.json({ event: newEvent }, { status: 201 });
   } catch (error) {
     console.error('Erro ao criar evento do calendário:', error);
@@ -255,10 +295,10 @@ export async function PATCH(req: NextRequest) {
       },
     });
 
-    // 1. If it's a planned or linked running session, synchronize the RunningSession model
+    // 1. If it's a planned or linked running session, synchronize the RunningSession model (tenant-scoped)
     if (existing.referenceModel === 'RunningSession' && existing.referenceId) {
       await prisma.runningSession.updateMany({
-        where: { id: existing.referenceId },
+        where: { id: existing.referenceId, runningPlan: { runningProfileId } },
         data: {
           scheduledDate: targetDate,
           dayOfWeek: dayOfWeekName(targetDate),
@@ -266,30 +306,30 @@ export async function PATCH(req: NextRequest) {
       });
     }
 
-    // 2. If it's a running execution, update the execution's date as well
+    // 2. If it's a running execution, update the execution's date as well (tenant-scoped)
     if (existing.referenceModel === 'RunningExecution' && existing.referenceId) {
       await prisma.runningExecution.updateMany({
-        where: { id: existing.referenceId },
+        where: { id: existing.referenceId, runningProfileId },
         data: {
           date: targetDate,
         },
       });
     }
 
-    // 3. If it's a cross-training activity (planned or completed), synchronize its date as well
+    // 3. If it's a cross-training activity (planned or completed), synchronize its date as well (tenant-scoped)
     if (existing.referenceModel === 'CrossTrainingActivity' && existing.referenceId) {
       await prisma.crossTrainingActivity.updateMany({
-        where: { id: existing.referenceId },
+        where: { id: existing.referenceId, athleteProfileId },
         data: {
           date: targetDate,
         },
       });
     }
 
-    // 4. If it's a strength workout execution, synchronize its date as well
+    // 4. If it's a strength workout execution, synchronize its date as well (tenant-scoped)
     if (existing.referenceModel === 'WorkoutExecution' && existing.referenceId) {
       await prisma.workoutExecution.updateMany({
-        where: { id: existing.referenceId },
+        where: { id: existing.referenceId, athleteProfileId },
         data: {
           date: targetDate,
         },
@@ -308,7 +348,7 @@ export async function PATCH(req: NextRequest) {
       });
     }
 
-    lastSyncByAthlete.delete(existing.athleteProfileId);
+    invalidateCalendarSyncCache(existing.athleteProfileId);
     return NextResponse.json({ event: updated });
   } catch (error) {
     console.error('Erro ao atualizar evento do calendário:', error);

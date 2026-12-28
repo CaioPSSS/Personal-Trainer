@@ -20,6 +20,8 @@ import {
   predictRaceTimesFrom5kPace,
 } from '@/lib/running/vdot-predictor';
 import { analyzeMultiSportRadar } from '@/lib/scheduling/multi-sport-radar';
+import { fetchAthleteGapOverview } from '@/lib/training-gaps/repository';
+import { computeReturnAdjustedRunningPace } from '@/lib/training-gaps/return-ramp';
 
 export const dynamic = 'force-dynamic';
 
@@ -57,38 +59,49 @@ export async function GET(request: NextRequest) {
     // -------------------------------------------------------------------------
     // 1. Running profile, bounded executions, active plan, wellness & athlete rules
     // -------------------------------------------------------------------------
-    const [runningProfile, runningExecutions, runningPlan, recentWellnessLogs, athleteProfile] =
-      await Promise.all([
-        prisma.runningProfile.findUnique({
-          where: { id: runningProfileId },
-        }),
-        prisma.runningExecution.findMany({
-          where: {
-            runningProfileId,
-            date: { gte: oneYearAgoStr },
+    const [
+      runningProfile,
+      runningExecutions,
+      runningPlan,
+      recentWellnessLogs,
+      athleteProfile,
+      gapOverview,
+    ] = await Promise.all([
+      prisma.runningProfile.findUnique({
+        where: { id: runningProfileId },
+      }),
+      prisma.runningExecution.findMany({
+        where: {
+          runningProfileId,
+          date: { gte: oneYearAgoStr },
+        },
+        include: {
+          runningSession: {
+            select: { sessionType: true },
           },
-          include: {
-            runningSession: {
-              select: { sessionType: true },
-            },
-          },
-          orderBy: { date: 'asc' },
-          take: 500,
-        }),
-        prisma.runningPlan.findFirst({
-          where: { runningProfileId, status: 'active' },
-          include: { sessions: true },
-        }),
-        prisma.wellnessDaily.findMany({
-          where: { athleteProfileId, date: { gte: prevMondayStr, lte: todayStr } },
-          orderBy: { date: 'desc' },
-          take: 90,
-        }),
-        prisma.athleteProfile.findUnique({
-          where: { id: athleteProfileId },
-          select: { recurringCrossTraining: true },
-        }),
-      ]);
+        },
+        orderBy: { date: 'asc' },
+        take: 500,
+      }),
+      prisma.runningPlan.findFirst({
+        where: { runningProfileId, status: 'active' },
+        include: { sessions: true },
+      }),
+      prisma.wellnessDaily.findMany({
+        where: { athleteProfileId, date: { gte: prevMondayStr, lte: todayStr } },
+        orderBy: { date: 'desc' },
+        take: 90,
+      }),
+      prisma.athleteProfile.findUnique({
+        where: { id: athleteProfileId },
+        select: { recurringCrossTraining: true },
+      }),
+      fetchAthleteGapOverview({
+        athleteProfileId,
+        runningProfileId,
+        today: todayStr,
+      }),
+    ]);
 
     // 1.1 paceData + VDOT (filtered to qualifying performance runs)
     const qualifyingRuns = filterQualifyingPerformanceRuns(
@@ -156,6 +169,21 @@ export async function GET(request: NextRequest) {
       latestPaceEntry?.vdot ?? estimateVdotFrom5kPaceSec(baseline5kPaceSec);
     const racePredictions = predictRaceTimesFrom5kPace(baseline5kPaceSec);
 
+    const activeReturnRamp = gapOverview.activeReturnRamp;
+    const returnAdjustedPace5kSec =
+      activeReturnRamp.isActive && activeReturnRamp.runningPaceDecayPercent > 0
+        ? computeReturnAdjustedRunningPace(
+            baseline5kPaceSec,
+            activeReturnRamp.runningPaceDecayPercent
+          )
+        : null;
+    const returnAdjustedVdot = returnAdjustedPace5kSec
+      ? estimateVdotFrom5kPaceSec(returnAdjustedPace5kSec)
+      : null;
+    const returnAdjustedPredictions = returnAdjustedPace5kSec
+      ? predictRaceTimesFrom5kPace(returnAdjustedPace5kSec)
+      : null;
+
     // 1.2 volumeData (last 6 calendar weeks aggregated)
     const targetKmDefault = runningPlan?.weeklyTargetKm ?? 20.0;
     const volumeData: Array<{
@@ -174,7 +202,10 @@ export async function GET(request: NextRequest) {
       const actualKm = weekExecs.reduce((sum, e) => sum + (e.distanceKm || 0), 0);
 
       const plannedWeekSessions = runningPlan?.sessions.filter(
-        (s) => s.scheduledDate >= wMonStr && s.scheduledDate <= wSunStr
+        (s) =>
+          s.scheduledDate >= wMonStr &&
+          s.scheduledDate <= wSunStr &&
+          s.status !== 'excused'
       );
       const plannedTargetKm =
         plannedWeekSessions && plannedWeekSessions.length > 0
@@ -324,7 +355,9 @@ export async function GET(request: NextRequest) {
       completedCount: number;
       plannedCount: number;
       skippedCount: number;
+      excusedCount: number;
       percentage: number;
+      isPausedWeek: boolean;
     }> = [];
 
     for (let w = 5; w >= 0; w--) {
@@ -338,20 +371,23 @@ export async function GET(request: NextRequest) {
       const completedCount = weekEvents.filter((e) => e.status === 'completed').length;
       const plannedCount = weekEvents.filter((e) => e.status === 'planned').length;
       const skippedCount = weekEvents.filter((e) => e.status === 'skipped').length;
-      const total = completedCount + plannedCount + skippedCount;
-      const percentage = total > 0 ? Math.round((completedCount / total) * 100) : 0;
+      const excusedCount = weekEvents.filter((e) => e.status === 'excused').length;
+      const activeTotal = completedCount + plannedCount + skippedCount;
+      const percentage = activeTotal > 0 ? Math.round((completedCount / activeTotal) * 100) : 0;
 
       adherenceData.push({
         weekLabel: formatWeekLabelFromISO(wMonStr),
         completedCount,
         plannedCount,
         skippedCount,
+        excusedCount,
         percentage,
+        isPausedWeek: activeTotal === 0 && excusedCount > 0,
       });
     }
 
     // -------------------------------------------------------------------------
-    // 4. Current & Record Consecutive Day Streak Calculation
+    // 4. Current & Record Consecutive Day Streak Calculation (with Streak Freeze)
     // -------------------------------------------------------------------------
     const completedDates: string[] = [
       ...completedCalendar.map((c) => c.date),
@@ -360,10 +396,11 @@ export async function GET(request: NextRequest) {
       ...completedCross.map((x) => x.date),
     ];
 
-    const { currentStreak: streak, recordStreak } = computeStreakMetrics(
-      completedDates,
-      todayStr
-    );
+    const {
+      currentStreak: streak,
+      recordStreak,
+      isProtectedByGap: streakProtectedByGap,
+    } = computeStreakMetrics(completedDates, todayStr, gapOverview.excusedDateSet);
 
     // -------------------------------------------------------------------------
     // 5. Weekly Volume, Muscle Landmarks (#3), Readiness (#16), Radar, Weekly Review (#23)
@@ -397,7 +434,12 @@ export async function GET(request: NextRequest) {
     const prevStrengthStats = calcWorkoutsStats(prevWeekWorkouts);
 
     const plannedStrengthEvents = calendarEvents.filter(
-      (e) => e.eventType === 'strength' && e.date >= mondayStr && e.date <= sundayStr
+      (e) =>
+        e.eventType === 'strength' &&
+        e.status !== 'excused' &&
+        e.status !== 'skipped' &&
+        e.date >= mondayStr &&
+        e.date <= sundayStr
     );
     const strengthTargetSets = Math.max(16, plannedStrengthEvents.length * 12);
 
@@ -425,6 +467,7 @@ export async function GET(request: NextRequest) {
           e.eventType
         ) &&
         e.status !== 'skipped' &&
+        e.status !== 'excused' &&
         e.date >= mondayStr &&
         e.date <= sundayStr
     );
@@ -486,6 +529,7 @@ export async function GET(request: NextRequest) {
       recentRunningCount3d: recent3dRuns.length,
       recentCrossCount3d: recent3dCross.length,
       recentHighIntensityCount3d,
+      gapContext: gapOverview.readinessGapContext,
     });
 
     // Multi-Sport Radar for current calendar week
@@ -547,11 +591,15 @@ export async function GET(request: NextRequest) {
       paceData,
       currentVdot,
       racePredictions,
+      returnAdjustedVdot,
+      returnAdjustedPredictions,
+      returnRamp: activeReturnRamp,
       volumeData,
       strengthData,
       adherenceData,
       streak,
       recordStreak,
+      streakProtectedByGap,
       weeklyVolume,
       muscleVolume,
       personalRecords,

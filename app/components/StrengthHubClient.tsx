@@ -9,6 +9,8 @@ import StrengthCoachHub from './StrengthCoachHub';
 import HypertrophyDailyTracker from './HypertrophyDailyTracker';
 import ExerciseHistoryModal from './ExerciseHistoryModal';
 import CycleRenewalPrompt from './CycleRenewalPrompt';
+import TrainingGapBanner from './TrainingGapBanner';
+import { calculateCurrentWeek } from '@/lib/dateUtils';
 import { ErrorBoundary } from './ErrorBoundary';
 import StrengthProgressChart from './charts/StrengthProgressChart';
 import { AthleteProfile as PrismaAthleteProfile, MesocyclePlan } from '@prisma/client';
@@ -38,12 +40,17 @@ export default function StrengthHubClient({ initialAthleteProfile }: StrengthHub
 
   const coachHubMesocycle = useMemo(() => {
     if (!activeMesocycle) return undefined;
+    const currentWeek = calculateCurrentWeek(
+      activeMesocycle.startDate ?? activeMesocycle.createdAt,
+      activeMesocycle.durationWeeks || 4
+    );
     return {
       id: activeMesocycle.id,
       title: activeMesocycle.title,
       objective: activeMesocycle.objective,
       split: activeMesocycle.split,
       durationWeeks: activeMesocycle.durationWeeks,
+      currentWeek,
     };
   }, [activeMesocycle]);
 
@@ -216,7 +223,7 @@ export default function StrengthHubClient({ initialAthleteProfile }: StrengthHub
               Módulo de Força & Hipertrofia
             </span>
             <span className="text-slate-500">•</span>
-            <span className="text-xs text-slate-400">SmartFit SFR & Biomecânica</span>
+            <span className="text-xs text-slate-400">Alto SFR & Biomecânica</span>
           </div>
           <h1 className="text-2xl sm:text-3xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-indigo-300 via-purple-300 to-pink-300 mt-1">
             Treino de Hipertrofia
@@ -266,6 +273,15 @@ export default function StrengthHubClient({ initialAthleteProfile }: StrengthHub
           {coachRunMessage}
         </section>
       ) : null}
+
+      {/* Training Gap / Active Return Ramp Banner for Strength */}
+      <TrainingGapBanner
+        scope="strength"
+        onUpdated={() => {
+          setAnalyticsRefreshKey((k) => k + 1);
+          router.refresh();
+        }}
+      />
 
       {/* Automatic Cycle Renewal Suggestion for Strength */}
       <CycleRenewalPrompt

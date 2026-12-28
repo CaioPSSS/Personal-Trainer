@@ -913,7 +913,7 @@ export async function restoreSessionIfOrphan(
   if (remaining > 0) return false;
 
   const session = await prisma.runningSession.findUnique({ where: { id: sessionId } });
-  if (!session || session.status === 'skipped') return false;
+  if (!session || session.status === 'skipped' || session.status === 'excused') return false;
 
   if (session.status !== 'planned') {
     await prisma.runningSession.update({ where: { id: sessionId }, data: { status: 'planned' } });

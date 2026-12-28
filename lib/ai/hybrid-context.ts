@@ -1,6 +1,9 @@
 import { prisma } from '@/lib/prisma';
 import { shiftISODate, todayISO } from '@/lib/dates';
 import { computeDailyReadinessScore, DailyReadinessResult } from '@/lib/analytics/readiness-score';
+import { fetchAthleteGapOverview } from '@/lib/training-gaps/repository';
+import { ActiveReturnRampState } from '@/lib/training-gaps/return-ramp';
+import { buildTrainingGapDigest, TrainingGapDigest } from '@/lib/ai/context-builders';
 
 export interface HybridCoachingContext {
   runningProfile: {
@@ -27,6 +30,8 @@ export interface HybridCoachingContext {
     status: string;
   }>;
   readinessSummary: DailyReadinessResult;
+  trainingGapDigest: TrainingGapDigest | null;
+  returnRampState: ActiveReturnRampState;
 }
 
 /**
@@ -98,6 +103,7 @@ export async function fetchHybridCoachingContext(
     recentCross30d,
     recentWorkouts7d,
     recentWellness7d,
+    gapOverview,
   ] = await Promise.all([
     runningProfileId
       ? prisma.runningPlan.findFirst({
@@ -160,6 +166,11 @@ export async function fetchHybridCoachingContext(
       orderBy: { date: 'desc' },
       take: 7,
     }),
+    fetchAthleteGapOverview({
+      athleteProfileId,
+      runningProfileId,
+      today,
+    }),
   ]);
 
   const runs3d = recentRuns60d.filter((r) => r.date >= threeDaysAgo && r.date <= today);
@@ -186,7 +197,10 @@ export async function fetchHybridCoachingContext(
     recentRunningCount3d: runs3d.length,
     recentCrossCount3d: cross3d.length,
     recentHighIntensityCount3d,
+    gapContext: gapOverview.readinessGapContext,
   });
+
+  const trainingGapDigest = buildTrainingGapDigest(gapOverview);
 
   const weeklyKmLast7d = Math.round(
     recentRuns60d
@@ -218,5 +232,7 @@ export async function fetchHybridCoachingContext(
     runningSummary,
     crossTrainingSummary: recentCross30d,
     readinessSummary,
+    trainingGapDigest,
+    returnRampState: gapOverview.activeReturnRamp,
   };
 }

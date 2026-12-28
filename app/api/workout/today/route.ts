@@ -4,13 +4,14 @@ import { unauthorizedResponse } from '@/lib/auth';
 import { resolveRequestTenant } from '@/lib/user-context';
 import { todayISO, isISODate, diffISODaysSigned } from '@/lib/dates';
 import {
-  applyDeloadToPrescription,
   calculateProgressiveOverload,
   isCompoundExercise,
   roundToHalfKg,
   ExercisePreviousPerformanceData,
   PreviousExercisePerformance,
 } from '@/lib/progression/load-calculator';
+import { applyEffectiveModifiersToPrescription } from '@/lib/training-gaps/return-ramp';
+import { fetchAthleteGapOverview } from '@/lib/training-gaps/repository';
 import {
   calculateStrengthCalories,
   resolveAthleteWeightKg,
@@ -62,7 +63,8 @@ export async function GET(request: NextRequest) {
 
   try {
     const { searchParams } = new URL(request.url);
-    const date = searchParams.get('date') || todayISO();
+    const rawDate = searchParams.get('date');
+    const date = rawDate && isISODate(rawDate) ? rawDate : todayISO();
 
     // 1. Fetch active mesocycle plan
     const activePlan = await prisma.mesocyclePlan.findFirst({
@@ -172,11 +174,19 @@ export async function GET(request: NextRequest) {
       workoutToday = dayTemplates.find((t) => t.dayOrder === predictedDayOrder) || dayTemplates[0];
     }
 
-    // 4. Determine if it's a deload week BEFORE calculating overload & prescription targets
-    const weeks = await prisma.mesocycleWeek.findMany({
-      where: { mesocyclePlanId: activePlan.id },
-      orderBy: { weekNumber: 'asc' },
-    });
+    // 4. Determine if it's a deload week AND fetch active ReturnRamp state BEFORE calculating overload & prescription targets
+    const [weeks, gapOverview] = await Promise.all([
+      prisma.mesocycleWeek.findMany({
+        where: { mesocyclePlanId: activePlan.id },
+        orderBy: { weekNumber: 'asc' },
+      }),
+      fetchAthleteGapOverview({
+        athleteProfileId,
+        today: date,
+      }),
+    ]);
+
+    const activeReturnRamp = gapOverview.activeReturnRamp;
 
     const startISO =
       activePlan.startDate && isISODate(activePlan.startDate)
@@ -195,29 +205,77 @@ export async function GET(request: NextRequest) {
 
     const allPrescriptions = dayTemplates.flatMap((t) => t.prescriptions);
     if (allPrescriptions.length > 0) {
-      const historicalExecutions = await prisma.exerciseExecution.findMany({
-        where: {
-          workoutExecution: {
-            athleteProfileId,
-            status: 'completed',
-            date: { lt: date },
+      const gapStartDate = activeReturnRamp.isActive ? activeReturnRamp.gapStartDate : null;
+
+      const [historicalExecutions, preGapExecutions] = await Promise.all([
+        prisma.exerciseExecution.findMany({
+          where: {
+            workoutExecution: {
+              athleteProfileId,
+              status: 'completed',
+              date: { lt: date },
+            },
           },
-        },
-        orderBy: { createdAt: 'desc' },
-        take: 400,
-        include: { setExecutions: true },
-      });
+          orderBy: [
+            { workoutExecution: { date: 'desc' } },
+            { createdAt: 'desc' },
+          ],
+          take: 400,
+          include: {
+            setExecutions: true,
+            workoutExecution: { select: { date: true } },
+          },
+        }),
+        gapStartDate
+          ? prisma.exerciseExecution.findMany({
+              where: {
+                workoutExecution: {
+                  athleteProfileId,
+                  status: 'completed',
+                  date: { lt: gapStartDate },
+                },
+              },
+              orderBy: [
+                { workoutExecution: { date: 'desc' } },
+                { createdAt: 'desc' },
+              ],
+              take: 250,
+              include: {
+                setExecutions: true,
+                workoutExecution: { select: { date: true } },
+              },
+            })
+          : Promise.resolve([]),
+      ]);
 
       const latestByNormalizedName = new Map<string, (typeof historicalExecutions)[number]>();
+      const latestPreGapByNormalizedName = new Map<string, (typeof historicalExecutions)[number]>();
+
       for (const exec of historicalExecutions) {
         const key = normalizeTextKey(exec.exerciseName);
-        if (key && !latestByNormalizedName.has(key)) {
+        if (!key) continue;
+        if (!latestByNormalizedName.has(key)) {
           latestByNormalizedName.set(key, exec);
+        }
+        if (
+          gapStartDate &&
+          exec.workoutExecution.date < gapStartDate &&
+          !latestPreGapByNormalizedName.has(key)
+        ) {
+          latestPreGapByNormalizedName.set(key, exec);
+        }
+      }
+      for (const exec of preGapExecutions) {
+        const key = normalizeTextKey(exec.exerciseName);
+        if (key && !latestPreGapByNormalizedName.has(key)) {
+          latestPreGapByNormalizedName.set(key, exec);
         }
       }
 
       for (const rx of allPrescriptions) {
-        const lastExec = latestByNormalizedName.get(normalizeTextKey(rx.exerciseName));
+        const normKey = normalizeTextKey(rx.exerciseName);
+        const lastExec = latestByNormalizedName.get(normKey);
+        const lastPreGapExec = latestPreGapByNormalizedName.get(normKey);
 
         if (lastExec && lastExec.setExecutions.length > 0) {
           const validSets = lastExec.setExecutions.filter((s) => s.reps > 0);
@@ -230,8 +288,28 @@ export async function GET(request: NextRequest) {
 
           previousPerformances[rx.id] = `${bestSet.loadKg || 0}kg x ${bestSet.reps} reps (RPE ${bestSet.rpe ?? '?'})`;
 
-          const effectiveRx = applyDeloadToPrescription(rx, isDeload);
+          const effectiveRx = applyEffectiveModifiersToPrescription(rx, {
+            isDeload,
+            returnRamp: activeReturnRamp,
+          });
           const isCompound = isCompoundExercise(rx.exerciseName, rx.movementPattern);
+
+          let preGapMaxLoadKg: number | null = null;
+          if (lastPreGapExec && lastPreGapExec.setExecutions.length > 0) {
+            const preValid = lastPreGapExec.setExecutions.filter(
+              (s) => s.reps > 0 && (s.loadKg || 0) > 0
+            );
+            if (preValid.length > 0) {
+              preGapMaxLoadKg = Math.max(...preValid.map((s) => s.loadKg || 0));
+            }
+          }
+
+          const hasPostReturnExecution = Boolean(
+            activeReturnRamp.isActive &&
+              activeReturnRamp.returnStartedAt &&
+              lastExec.workoutExecution.date >= activeReturnRamp.returnStartedAt
+          );
+
           const perfInput: PreviousExercisePerformance = {
             exerciseName: rx.exerciseName,
             movementPattern: rx.movementPattern,
@@ -241,6 +319,15 @@ export async function GET(request: NextRequest) {
             targetRpeMin: effectiveRx.targetRpeMin ?? 7,
             targetRpeMax: effectiveRx.targetRpeMax ?? 8.5,
             isDeload,
+            returnRamp: activeReturnRamp.isActive
+              ? {
+                  phase: activeReturnRamp.phase === 2 ? 2 : 1,
+                  loadMultiplier: activeReturnRamp.loadMultiplier,
+                  preGapMaxLoadKg,
+                  hasPostReturnExecution,
+                  reasonLabel: activeReturnRamp.phaseLabelPTBR,
+                }
+              : null,
             completedSets: lastExec.setExecutions.map((s) => ({
               setNumber: s.setNumber,
               loadKg: s.loadKg || 0,
@@ -314,19 +401,28 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    const effectiveTemplates = isDeload
+    const hasModifiers = isDeload || activeReturnRamp.isActive;
+    const effectiveTemplates = hasModifiers
       ? dayTemplates.map((tmpl) => ({
           ...tmpl,
-          prescriptions: tmpl.prescriptions.map((rx) => applyDeloadToPrescription(rx, true)),
+          prescriptions: tmpl.prescriptions.map((rx) =>
+            applyEffectiveModifiersToPrescription(rx, {
+              isDeload,
+              returnRamp: activeReturnRamp,
+            })
+          ),
         }))
       : dayTemplates;
 
     const effectiveWorkoutToday = workoutToday
-      ? isDeload
+      ? hasModifiers
         ? {
             ...workoutToday,
             prescriptions: workoutToday.prescriptions.map((rx) =>
-              applyDeloadToPrescription(rx, true)
+              applyEffectiveModifiersToPrescription(rx, {
+                isDeload,
+                returnRamp: activeReturnRamp,
+              })
             ),
           }
         : workoutToday
@@ -344,6 +440,7 @@ export async function GET(request: NextRequest) {
       progressionData,
       previousPerformance: progressionData,
       isDeload,
+      returnRamp: activeReturnRamp,
       currentWeekNumber,
       readiness: hybridContext.readinessSummary,
       weekRules: {

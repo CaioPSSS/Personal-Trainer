@@ -261,6 +261,7 @@ describe('Multi-Sport Analytics & New Features Suite (#3, #4, #10, #15, #16, #23
     assert.deepEqual(computeStreakMetrics([], '2026-11-09'), {
       currentStreak: 0,
       recordStreak: 0,
+      isProtectedByGap: false,
     });
   });
 

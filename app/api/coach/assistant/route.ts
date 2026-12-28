@@ -28,6 +28,7 @@ import {
   parseRestrictionTags,
 } from '@/lib/ai/safety-filter';
 import { fetchHybridCoachingContext } from '@/lib/ai/hybrid-context';
+import { fetchAthleteGapOverview } from '@/lib/training-gaps/repository';
 import {
   ASSISTANT_COACH_DEFAULT_CASCADE,
   resolveModelCascade,
@@ -781,24 +782,68 @@ export async function PATCH(request: NextRequest) {
       }
     }
 
-    // 3. Look up historical performance for the newly selected exercise (accent-insensitive)
+    // 3. Look up historical performance for the newly selected exercise (accent-insensitive & ReturnRamp-aware)
     let replacementProgression: ExercisePreviousPerformanceData | null = null;
     let replacementPreviousPerformanceText: string | null = null;
 
-    const recentExecutions = await prisma.exerciseExecution.findMany({
-      where: {
-        workoutExecution: {
-          athleteProfileId,
-          status: 'completed',
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 300,
-      include: { setExecutions: true },
+    const gapOverview = await fetchAthleteGapOverview({
+      athleteProfileId,
+      today: todayISO(),
     });
+    const activeReturnRamp = gapOverview.activeReturnRamp;
+    const gapStartDate = activeReturnRamp.isActive ? activeReturnRamp.gapStartDate : null;
+
+    const [recentExecutions, preGapExecutions] = await Promise.all([
+      prisma.exerciseExecution.findMany({
+        where: {
+          workoutExecution: {
+            athleteProfileId,
+            status: 'completed',
+          },
+        },
+        orderBy: [
+          { workoutExecution: { date: 'desc' } },
+          { createdAt: 'desc' },
+        ],
+        take: 300,
+        include: {
+          setExecutions: true,
+          workoutExecution: { select: { date: true } },
+        },
+      }),
+      gapStartDate
+        ? prisma.exerciseExecution.findMany({
+            where: {
+              workoutExecution: {
+                athleteProfileId,
+                status: 'completed',
+                date: { lt: gapStartDate },
+              },
+            },
+            orderBy: [
+              { workoutExecution: { date: 'desc' } },
+              { createdAt: 'desc' },
+            ],
+            take: 250,
+            include: {
+              setExecutions: true,
+              workoutExecution: { select: { date: true } },
+            },
+          })
+        : Promise.resolve([]),
+    ]);
 
     const lastExec =
       recentExecutions.find((ex) => isSameExerciseName(ex.exerciseName, selectedTitle)) ?? null;
+    const lastPreGapExec = gapStartDate
+      ? preGapExecutions.find((ex) => isSameExerciseName(ex.exerciseName, selectedTitle)) ??
+        recentExecutions.find(
+          (ex) =>
+            isSameExerciseName(ex.exerciseName, selectedTitle) &&
+            ex.workoutExecution.date < gapStartDate
+        ) ??
+        null
+      : null;
 
     if (lastExec && lastExec.setExecutions.length > 0) {
       const validSets = lastExec.setExecutions.filter((s) => s.reps > 0);
@@ -808,6 +853,22 @@ export async function PATCH(request: NextRequest) {
           : lastExec.setExecutions[0];
 
       replacementPreviousPerformanceText = `${bestSet.loadKg || 0}kg x ${bestSet.reps} reps (RPE ${bestSet.rpe ?? '?'})`;
+
+      let preGapMaxLoadKg: number | null = null;
+      if (lastPreGapExec && lastPreGapExec.setExecutions.length > 0) {
+        const preValid = lastPreGapExec.setExecutions.filter(
+          (s) => s.reps > 0 && (s.loadKg || 0) > 0
+        );
+        if (preValid.length > 0) {
+          preGapMaxLoadKg = Math.max(...preValid.map((s) => s.loadKg || 0));
+        }
+      }
+
+      const hasPostReturnExecution = Boolean(
+        activeReturnRamp.isActive &&
+          activeReturnRamp.returnStartedAt &&
+          lastExec.workoutExecution.date >= activeReturnRamp.returnStartedAt
+      );
 
       const pattern = targetRxForProgression?.movementPattern ?? body.movementPattern ?? lastExec.movementPattern ?? '';
       const prog = calculateProgressiveOverload({
@@ -819,6 +880,15 @@ export async function PATCH(request: NextRequest) {
         targetRpeMin: targetRxForProgression?.targetRpeMin ?? 7,
         targetRpeMax: targetRxForProgression?.targetRpeMax ?? 8.5,
         isDeload: isDeloadToday,
+        returnRamp: activeReturnRamp.isActive
+          ? {
+              phase: activeReturnRamp.phase === 2 ? 2 : 1,
+              loadMultiplier: activeReturnRamp.loadMultiplier,
+              preGapMaxLoadKg,
+              hasPostReturnExecution,
+              reasonLabel: activeReturnRamp.phaseLabelPTBR,
+            }
+          : null,
         completedSets: lastExec.setExecutions.map((s) => ({
           setNumber: s.setNumber,
           loadKg: s.loadKg || 0,

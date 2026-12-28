@@ -19,6 +19,19 @@ enum ScheduleStatus {
   planned
   completed
   skipped
+  excused
+}
+
+enum TrainingGapSeverity {
+  mild
+  moderate_severe
+}
+
+enum TrainingGapStatus {
+  active_pause
+  returning
+  completed
+  cancelled
 }
 
 enum WorkoutExecutionStatus {
@@ -85,6 +98,30 @@ model AthleteProfile {
   runningProfile          RunningProfile?
   stravaIntegration       StravaIntegration?
   exerciseSwapSuggestions ExerciseSwapSuggestion[]
+  trainingGaps            TrainingGap[]
+}
+
+model TrainingGap {
+  id                   String               @id @default(cuid())
+  athleteProfileId     String
+  startDate            String               // "YYYY-MM-DD"
+  endDate              String               // "YYYY-MM-DD"
+  reasons              Json                 // string[]: "travel" | "illness" | "injury" | "routine" | "unspecified"
+  severity             TrainingGapSeverity?
+  symptomFreeConfirmed Boolean              @default(true)
+  returnWeightKg       Float?
+  notes                String?              @db.Text
+  status               TrainingGapStatus    @default(returning)
+  returnStartedAt      String?              // "YYYY-MM-DD"
+  rampRequiredSessions Int                  @default(0)
+  excusedEventsCount   Int                  @default(0)
+  createdAt            DateTime             @default(now())
+  updatedAt            DateTime             @updatedAt
+
+  athleteProfile       AthleteProfile       @relation(fields: [athleteProfileId], references: [id], onDelete: Cascade)
+
+  @@index([athleteProfileId, startDate(sort: Desc)])
+  @@index([athleteProfileId, status])
 }
 
 model MesocyclePlan {

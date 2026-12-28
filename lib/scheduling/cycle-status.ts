@@ -43,6 +43,7 @@ export interface RunningCycleStatusResult {
   lastSessionDate: string | null;
   completedSessions: number;
   skippedSessions: number;
+  excusedSessions: number;
   totalSessions: number;
   remainingPlannedCount: number;
   daysUntilEnd: number | null;
@@ -233,6 +234,7 @@ export function evaluateRunningCycleStatus(
       lastSessionDate: null,
       completedSessions: 0,
       skippedSessions: 0,
+      excusedSessions: 0,
       totalSessions: 0,
       remainingPlannedCount: 0,
       daysUntilEnd: null,
@@ -247,6 +249,7 @@ export function evaluateRunningCycleStatus(
   const totalSessions = activePlan.sessions.length;
   const completedSessions = activePlan.sessions.filter((s) => s.status === 'completed').length;
   const skippedSessions = activePlan.sessions.filter((s) => s.status === 'skipped').length;
+  const excusedSessions = activePlan.sessions.filter((s) => s.status === 'excused').length;
   const remainingPlannedCount = activePlan.sessions.filter(
     (s) => s.status === 'planned' && s.scheduledDate >= today
   ).length;
@@ -294,6 +297,7 @@ export function evaluateRunningCycleStatus(
     lastSessionDate,
     completedSessions,
     skippedSessions,
+    excusedSessions,
     totalSessions,
     remainingPlannedCount,
     daysUntilEnd,

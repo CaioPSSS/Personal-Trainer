@@ -27,6 +27,7 @@ import { calculateEstimated1RM } from '@/lib/analytics/hypertrophy-analytics';
 import PostWorkoutSummaryModal, { PostWorkoutSummaryModalProps } from './PostWorkoutSummaryModal';
 import ExerciseHistoryModal from './ExerciseHistoryModal';
 import { ExercisePreviousPerformanceData } from '@/lib/progression/load-calculator';
+import type { ActiveReturnRampState } from '@/lib/training-gaps/return-ramp';
 import { formatMovementPattern } from '@/lib/labels';
 
 interface SwapSuggestionItem {
@@ -172,6 +173,7 @@ export default function HypertrophyDailyTracker({ onSaved }: HypertrophyDailyTra
   const [previousPerformances, setPreviousPerformances] = useState<Record<string, string>>({});
   const [progressionData, setProgressionData] = useState<Record<string, ExercisePreviousPerformanceData>>({});
   const [isDeload, setIsDeload] = useState(false);
+  const [returnRamp, setReturnRamp] = useState<ActiveReturnRampState | null>(null);
   const [currentWeekNumber, setCurrentWeekNumber] = useState(1);
   const [isSummaryModalOpen, setIsSummaryModalOpen] = useState(false);
   const [summaryModalProps, setSummaryModalProps] = useState<PostWorkoutSummaryModalProps | null>(null);
@@ -255,6 +257,7 @@ export default function HypertrophyDailyTracker({ onSaved }: HypertrophyDailyTra
         const progs: Record<string, ExercisePreviousPerformanceData> = data.progressionData || data.previousPerformance || {};
         setProgressionData(progs);
         setIsDeload(data.isDeload || false);
+        setReturnRamp(data.returnRamp?.isActive ? data.returnRamp : null);
         setCurrentWeekNumber(data.currentWeekNumber || 1);
         setReadiness(data.readiness || null);
 
@@ -1009,7 +1012,7 @@ export default function HypertrophyDailyTracker({ onSaved }: HypertrophyDailyTra
 
   return (
     <form onSubmit={handleSubmit} className="space-y-6">
-      {isDeload && (
+      {isDeload && !returnRamp?.isActive && (
         <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-2xl flex items-start gap-3 shadow-sm mb-6">
           <span className="text-amber-300 font-bold mt-0.5 text-lg">⚠️</span>
           <div>
@@ -1099,6 +1102,23 @@ export default function HypertrophyDailyTracker({ onSaved }: HypertrophyDailyTra
           >
             Descartar
           </button>
+        </div>
+      )}
+
+      {returnRamp?.isActive && (
+        <div className="bg-amber-500/10 border border-amber-500/35 p-3.5 rounded-xl flex items-start gap-3">
+          <span className="text-amber-300 text-base mt-0.5">🛡️</span>
+          <div className="space-y-0.5">
+            <p className="text-sm text-amber-200 font-bold">
+              {returnRamp.phaseLabelPTBR} ativa ({returnRamp.reasonsLabelPTBR})
+            </p>
+            <p className="text-xs text-amber-100/80">
+              Ajuste automático aplicado: <strong>-{Math.round((1 - returnRamp.loadMultiplier) * 100)}% carga</strong>,{' '}
+              <strong>-{Math.round((1 - returnRamp.setsMultiplier) * 100)}% séries</strong> e{' '}
+              <strong>RPE ≤ {returnRamp.rpeCap}</strong> para readaptação segura sem DMT severa.
+              {isDeload ? ' Harmonizado com a semana de Deload (sem duplo desconto).' : ''} Todos os campos permanecem editáveis.
+            </p>
+          </div>
         </div>
       )}
 
@@ -1345,6 +1365,19 @@ export default function HypertrophyDailyTracker({ onSaved }: HypertrophyDailyTra
                                 return (
                                   <span className="inline-flex items-center gap-1 text-[11px] text-indigo-300 font-semibold bg-indigo-500/15 border border-indigo-500/30 px-2.5 py-0.5 rounded-full">
                                     Primeira sessão
+                                  </span>
+                                );
+                              }
+                              if (prog.action === 'return_ramp') {
+                                return (
+                                  <span
+                                    title={prog.reason || prog.progressionReason}
+                                    className="inline-flex items-center gap-1 text-[11px] text-amber-200 font-semibold bg-amber-500/20 border border-amber-400/40 px-2.5 py-0.5 rounded-full"
+                                  >
+                                    🛡️ Rampa: {prog.suggestedLoadKg} kg
+                                    {prog.deltaKg !== 0
+                                      ? ` (${prog.deltaKg > 0 ? `+${prog.deltaKg}` : prog.deltaKg} kg)`
+                                      : ''}
                                   </span>
                                 );
                               }

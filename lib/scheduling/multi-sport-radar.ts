@@ -123,7 +123,7 @@ export function analyzeMultiSportRadar(params: {
   const runSessionMap = new Map(runningSessions.map((s) => [s.id, s]));
   const crossMap = new Map(crossTrainingActivities.map((c) => [c.id, c]));
 
-  const activeEvents = weekEvents.filter((ev) => ev.status !== 'skipped');
+  const activeEvents = weekEvents.filter((ev) => ev.status !== 'skipped' && ev.status !== 'excused');
 
   const lowerStrengthDates: Array<{ date: string; title: string }> = [];
   const highImpactRunDates: Array<{ date: string; title: string }> = [];

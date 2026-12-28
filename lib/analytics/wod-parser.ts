@@ -172,7 +172,7 @@ export interface ICalEventInput {
   date: string; // YYYY-MM-DD
   summary: string;
   description: string;
-  status: 'planned' | 'completed' | 'skipped';
+  status: 'planned' | 'completed' | 'skipped' | 'excused';
 }
 
 function escapeICalText(text: string): string {
@@ -206,7 +206,7 @@ export function generateICalendarFeed(events: ICalEventInput[]): string {
   ];
 
   for (const ev of events) {
-    if (ev.status === 'skipped') continue;
+    if (ev.status === 'skipped' || ev.status === 'excused') continue;
     const startCompact = ev.date.replace(/-/g, '');
     const endCompact = nextISODateForAllDayEnd(ev.date);
     const statusPrefix = ev.status === 'completed' ? '✅ ' : '';

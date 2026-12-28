@@ -8,6 +8,7 @@ import {
   evaluateRunningCycleStatus,
   evaluateStrengthCycleStatus,
 } from '@/lib/scheduling/cycle-status';
+import { fetchAthleteGapOverview } from '@/lib/training-gaps/repository';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,6 +27,7 @@ export async function GET(request: NextRequest) {
       activeMesocycle,
       runningProfile,
       activeRunningPlan,
+      gapOverview,
     ] = await Promise.all([
       prisma.athleteProfile.findUnique({
         where: { id: athleteProfileId },
@@ -68,6 +70,11 @@ export async function GET(request: NextRequest) {
             orderBy: { scheduledDate: 'asc' },
           },
         },
+      }),
+      fetchAthleteGapOverview({
+        athleteProfileId,
+        runningProfileId,
+        today,
       }),
     ]);
 
@@ -140,6 +147,19 @@ export async function GET(request: NextRequest) {
       strength,
       running,
       anyNeedsRenewal: strength.needsRenewal || running.needsRenewal,
+      gapContext: {
+        hasActivePause: Boolean(gapOverview.activePause),
+        hasActiveReturnRamp: gapOverview.activeReturnRamp.isActive,
+        hasUnexplainedGap: Boolean(gapOverview.detectedUnexplainedGap),
+        reasonsLabelPTBR: gapOverview.activeReturnRamp.isActive
+          ? gapOverview.activeReturnRamp.reasonsLabelPTBR
+          : gapOverview.activePause?.reasonsLabelPTBR ?? null,
+        durationDays: gapOverview.activeReturnRamp.isActive
+          ? gapOverview.activeReturnRamp.durationDays
+          : gapOverview.detectedUnexplainedGap?.durationDays ??
+            gapOverview.activePause?.durationDays ??
+            0,
+      },
     });
   } catch (error) {
     console.error('[GET /api/cycles/status] Erro ao avaliar status dos ciclos:', error);

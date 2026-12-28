@@ -358,34 +358,82 @@ export function computeWeeklyMuscleVolume(params: {
 
 /**
  * Computes current active streak (from `today` or `today - 1`) and all-time historical record streak.
+ * Supports Streak Freeze over `excusedDates` (TrainingGap windows): excused days bridge the gap
+ * without breaking the prior streak and without inflating the number of trained days.
  */
 export function computeStreakMetrics(
   completedDates: Iterable<string>,
-  today: string
-): { currentStreak: number; recordStreak: number } {
+  today: string,
+  excusedDates?: Iterable<string>
+): { currentStreak: number; recordStreak: number; isProtectedByGap: boolean } {
   const uniqueDates = Array.from(
     new Set(
       Array.from(completedDates).filter((d): d is string => isISODate(d))
     )
   ).sort();
 
+  const excusedSet = new Set<string>(
+    excusedDates
+      ? Array.from(excusedDates).filter((d): d is string => isISODate(d))
+      : []
+  );
+
   if (uniqueDates.length === 0) {
-    return { currentStreak: 0, recordStreak: 0 };
+    return {
+      currentStreak: 0,
+      recordStreak: 0,
+      isProtectedByGap: excusedSet.has(today) || excusedSet.has(shiftISODate(today, -1)),
+    };
   }
 
   const dateSet = new Set(uniqueDates);
 
   let currentStreak = 0;
-  let cursor = dateSet.has(today) ? today : shiftISODate(today, -1);
-  while (dateSet.has(cursor)) {
-    currentStreak += 1;
-    cursor = shiftISODate(cursor, -1);
+  let isProtectedByGap = false;
+  let cursor = dateSet.has(today)
+    ? today
+    : excusedSet.has(today)
+      ? today
+      : shiftISODate(today, -1);
+
+  const earliestDate = uniqueDates[0];
+  let safetyCounter = 0;
+
+  while (cursor >= earliestDate && safetyCounter < 1500) {
+    safetyCounter += 1;
+    if (dateSet.has(cursor)) {
+      currentStreak += 1;
+      cursor = shiftISODate(cursor, -1);
+      continue;
+    }
+    if (excusedSet.has(cursor)) {
+      isProtectedByGap = true;
+      cursor = shiftISODate(cursor, -1);
+      continue;
+    }
+    break;
   }
+
+  if (currentStreak === 0) {
+    isProtectedByGap = false;
+  }
+
+  const areBridgedByExcusedDays = (prevDate: string, nextDate: string): boolean => {
+    let probe = shiftISODate(prevDate, 1);
+    if (probe === nextDate) return true;
+    let steps = 0;
+    while (probe < nextDate && steps < 400) {
+      if (!excusedSet.has(probe)) return false;
+      probe = shiftISODate(probe, 1);
+      steps += 1;
+    }
+    return probe === nextDate;
+  };
 
   let recordStreak = 1;
   let running = 1;
   for (let i = 1; i < uniqueDates.length; i += 1) {
-    if (shiftISODate(uniqueDates[i - 1], 1) === uniqueDates[i]) {
+    if (areBridgedByExcusedDays(uniqueDates[i - 1], uniqueDates[i])) {
       running += 1;
       if (running > recordStreak) {
         recordStreak = running;
@@ -398,6 +446,7 @@ export function computeStreakMetrics(
   return {
     currentStreak,
     recordStreak: Math.max(currentStreak, recordStreak),
+    isProtectedByGap,
   };
 }
 

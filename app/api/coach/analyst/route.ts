@@ -166,6 +166,7 @@ export async function POST(request: NextRequest) {
       runningSummary: hybridContext.runningSummary,
       crossTrainingSummary: hybridContext.crossTrainingSummary,
       readinessSummary: hybridContext.readinessSummary,
+      trainingGapDigest: hybridContext.trainingGapDigest,
       exerciseSubstitutionSummary,
     });
 

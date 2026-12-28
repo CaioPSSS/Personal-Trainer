@@ -12,7 +12,19 @@ export const APP_TIMEZONE = process.env.APP_TIMEZONE || 'America/Sao_Paulo';
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function isISODate(value: unknown): value is string {
-  return typeof value === 'string' && ISO_DATE_RE.test(value);
+  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) {
+    return false;
+  }
+  const [y, m, d] = value.split('-').map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) {
+    return false;
+  }
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  return (
+    utc.getUTCFullYear() === y &&
+    utc.getUTCMonth() === m - 1 &&
+    utc.getUTCDate() === d
+  );
 }
 
 /**

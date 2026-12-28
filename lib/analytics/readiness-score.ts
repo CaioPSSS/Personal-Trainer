@@ -1,3 +1,5 @@
+import type { GapReadinessContext } from '@/lib/training-gaps/return-ramp';
+
 export interface ReadinessScoreBreakdown {
   sleepScore: number;
   recoveryWellnessScore: number;
@@ -12,6 +14,8 @@ export interface DailyReadinessResult {
   recommendation: string;
   hasWellnessToday: boolean;
   acuteSessionsLast3Days: number;
+  isReturnAdjusted?: boolean;
+  isActivePause?: boolean;
   breakdown: ReadinessScoreBreakdown;
 }
 
@@ -44,6 +48,7 @@ export function computeDailyReadinessScore(params: {
   recentRunningCount3d: number;
   recentCrossCount3d: number;
   recentHighIntensityCount3d: number;
+  gapContext?: GapReadinessContext | null;
 }): DailyReadinessResult {
   const {
     latestWellness,
@@ -52,6 +57,7 @@ export function computeDailyReadinessScore(params: {
     recentRunningCount3d,
     recentCrossCount3d,
     recentHighIntensityCount3d,
+    gapContext,
   } = params;
 
   const hasWellnessToday = latestWellness?.date === todayStr;
@@ -99,12 +105,14 @@ export function computeDailyReadinessScore(params: {
   }
 
   const rawTotal = 20 + sleepScore + recoveryWellnessScore - acuteLoadPenalty + nutritionBonusOrPenalty;
-  const score = Math.max(15, Math.min(100, Math.round(rawTotal)));
+  let score = Math.max(15, Math.min(100, Math.round(rawTotal)));
 
   let status: DailyReadinessResult['status'] = 'green';
   let label = 'Prontidão Alta — Sinal Verde para Sobrecarga';
   let recommendation =
     'Sistema nervoso e recuperação muscular alinhados. Excelente dia para buscar progressão de carga ou repetições dentro do RPE alvo.';
+  let isReturnAdjusted = false;
+  let isActivePause = false;
 
   if (score < 55) {
     status = 'red';
@@ -118,6 +126,50 @@ export function computeDailyReadinessScore(params: {
       'Boa condição para cumprir a planilha prescrita. Evite falhas concêntricas precoces nas primeiras séries dos exercícios compostos.';
   }
 
+  // Training Gap / ACWR / Post-Illness safety overrides
+  if (gapContext?.isActivePauseToday) {
+    isActivePause = true;
+    status = 'yellow';
+    label = 'Modo Pausa / Viagem Ativo';
+    recommendation = gapContext.reasonsLabelPTBR
+      ? `Agenda em pausa (${gapContext.reasonsLabelPTBR}). Sem cobranças ou penalidades de aderência — descanse bem e retome com rampa gradual quando voltar.`
+      : 'Agenda em pausa ativa. Sem cobranças ou penalidades de aderência — retome com rampa gradual quando estiver pronto.';
+  } else if (gapContext?.hasIllness && gapContext.symptomFreeConfirmed === false) {
+    isReturnAdjusted = true;
+    score = Math.min(score, 42);
+    status = 'red';
+    label = 'Recuperação Pós-Doença — Aguardar +48h Sem Sintomas';
+    recommendation =
+      'Você indicou que ainda não completou 48h sem febre ou sintomas sistêmicos. Priorize repouso, hidratação e retome com estímulo leve apenas após recuperação completa.';
+  } else if (
+    (gapContext?.isReturnRampActive && gapContext.rampPhase === 1) ||
+    (gapContext?.daysSinceLastActivity != null && gapContext.daysSinceLastActivity >= 10)
+  ) {
+    isReturnAdjusted = true;
+    if (status === 'green') {
+      status = 'yellow';
+    }
+    label = 'Retorno Gradual — Readaptação Neuromuscular';
+    const rpeText = gapContext?.rpeCap != null ? `RPE ≤ ${gapContext.rpeCap}` : 'RIR 3–4';
+    const loadText =
+      gapContext && gapContext.loadReductionPct > 0
+        ? `-${gapContext.loadReductionPct}% carga`
+        : 'cargas reduzidas';
+    const setsText =
+      gapContext && gapContext.setsReductionPct > 0
+        ? `-${gapContext.setsReductionPct}% séries`
+        : 'volume reduzido';
+    recommendation = `Recuperação basal boa, mas carga crônica reduzida após pausa. Evite buscar falha hoje: siga a Rampa Fase 1 (${loadText}, ${setsText}, ${rpeText}) para proteger articulações e evitar DMT severa.`;
+  } else if (gapContext?.isReturnRampActive && gapContext.rampPhase === 2) {
+    isReturnAdjusted = true;
+    if (score >= 65) {
+      status = 'yellow';
+      label = 'Rampa Fase 2 — Reconstrução Progressiva';
+      recommendation =
+        'Adaptação inicial concluída! Avance com consistência técnica em direção às cargas habituais, respeitando o teto de RPE da Fase 2 antes de retomar a sobrecarga plena.';
+    }
+  }
+
   return {
     score,
     status,
@@ -125,6 +177,8 @@ export function computeDailyReadinessScore(params: {
     recommendation,
     hasWellnessToday,
     acuteSessionsLast3Days: totalSessions3d,
+    isReturnAdjusted,
+    isActivePause,
     breakdown: {
       sleepScore,
       recoveryWellnessScore,

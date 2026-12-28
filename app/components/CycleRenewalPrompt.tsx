@@ -24,6 +24,13 @@ interface CyclesStatusResponse {
   strength: StrengthCycleStatusResult;
   running: RunningCycleStatusResult;
   anyNeedsRenewal: boolean;
+  gapContext?: {
+    hasActivePause: boolean;
+    hasActiveReturnRamp: boolean;
+    hasUnexplainedGap: boolean;
+    reasonsLabelPTBR: string | null;
+    durationDays: number;
+  };
 }
 
 export interface CycleRenewalPromptProps {
@@ -292,8 +299,17 @@ export default function CycleRenewalPrompt({
     (showStrength && statusData.strength.status === 'completed') ||
     (showRunning && statusData.running.status === 'completed');
 
-  const headline =
-    showStrength && showRunning
+  const hasGapRenewalContext = Boolean(
+    statusData.gapContext?.hasActiveReturnRamp || statusData.gapContext?.hasUnexplainedGap
+  );
+
+  const headline = hasGapRenewalContext
+    ? showStrength && showRunning
+      ? 'Reconstruir novos ciclos pós-pausa'
+      : showStrength
+        ? 'Reconstruir mesociclo pós-pausa'
+        : 'Reconstruir ciclo de corrida pós-pausa'
+    : showStrength && showRunning
       ? 'Ciclos de Musculação e Corrida concluídos!'
       : showStrength
         ? statusData.strength.status === 'completed'
@@ -360,7 +376,10 @@ export default function CycleRenewalPrompt({
               </h3>
 
               <p className="text-xs text-slate-300 leading-relaxed">
-                {summaryItems.join(' ')} Deseja que o Coach IA gere o próximo período mantendo sua progressão?
+                {summaryItems.join(' ')}{' '}
+                {hasGapRenewalContext
+                  ? `Detectamos pausa${statusData.gapContext?.reasonsLabelPTBR ? ` (${statusData.gapContext.reasonsLabelPTBR})` : ''}${statusData.gapContext?.durationDays ? ` de ${statusData.gapContext.durationDays} dias` : ''}. Deseja que o Coach IA gere um novo ciclo adaptado para retomada segura (Estratégia B)?`
+                  : 'Deseja que o Coach IA gere o próximo período mantendo sua progressão?'}
               </p>
             </div>
           </div>

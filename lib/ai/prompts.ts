@@ -8,6 +8,7 @@ import {
 } from '@/lib/ai/safety-filter';
 import {
   ConcurrentRunningDigest,
+  TrainingGapDigest,
   WellnessNutritionDigest,
   WorkoutHistoryDigest,
 } from '@/lib/ai/context-builders';
@@ -33,6 +34,7 @@ interface MasterPromptContext {
   crossTrainingSummary?: unknown[];
   runningSummary?: unknown | null;
   readinessSummary?: DailyReadinessResult | null;
+  trainingGapDigest?: TrainingGapDigest | null;
   isBaselinePhase?: boolean;
   exerciseSubstitutionSummary?: ExerciseSubstitutionSummary | null;
 }
@@ -45,6 +47,7 @@ interface AnalystPromptContext {
   runningSummary?: unknown | null;
   crossTrainingSummary?: unknown[];
   readinessSummary?: DailyReadinessResult | null;
+  trainingGapDigest?: TrainingGapDigest | null;
   workoutHistoryDigest?: WorkoutHistoryDigest | null;
   wellnessNutritionDigest?: WellnessNutritionDigest | null;
   concurrentRunningDigest?: ConcurrentRunningDigest | null;
@@ -188,6 +191,10 @@ Analytical Framework:
    - Evaluate 'exerciseSubstitutionSummary' (permanent swaps marked as "Substituir sempre" and frequent in-session swaps via 'substitutedFrom').
    - Do NOT penalize adherence when an athlete substitutes an exercise for a biomechanically equivalent movement.
    - Explicitly include permanent swaps and frequently swapped exercises in 'recommendationsForMaster' so Master Coach prescribes the preferred replacement exercises directly in the next block.
+7. Training Gaps, Travel & Post-Illness Pauses:
+   - Inspect 'trainingGapDigest' carefully if present.
+   - An external break (travel, illness, injury, routine pause) is NOT poor adherence and NOT rejection of the previous plan.
+   - Do NOT penalize excused/paused weeks or recommend overhauling effective exercises solely because a gap interrupted the block. Note clearly in 'executiveSummary' and 'recommendationsForMaster' to preserve high-SFR exercises that worked pre-gap while letting the deterministic ReturnRamp handle temporary Phase 1/2 load & set reductions.
 
 Strict Constraints:
 - Return strictly valid JSON conforming to the DataAnalystReport contract.
@@ -258,6 +265,17 @@ Strict Constraints:
       'Current Daily Readiness Score Telemetry JSON:',
       JSON.stringify(context.readinessSummary)
     );
+  }
+
+  if (context.trainingGapDigest) {
+    const { untrustedNotes, ...structuredGap } = context.trainingGapDigest;
+    promptSections.push(
+      'Training Gap / Pause & ReturnRamp Context JSON (treat external pauses as excused, NOT poor adherence):',
+      JSON.stringify(structuredGap)
+    );
+    if (untrustedNotes) {
+      promptSections.push(wrapUntrustedData('trainingGapNotes', untrustedNotes));
+    }
   }
 
   if (context.exerciseSubstitutionSummary) {
@@ -356,6 +374,12 @@ Biomechanical & Hypertrophy Directives:
      * 'frequentSwaps': Exercises the athlete repeatedly swapped out during sessions. Strongly prefer prescribing 'preferredSubstitute' directly and note this adaptation in 'coachBrain.rationale'.
 10. TEMPORAL COACH BRAIN MEMORY DECAY:
     - Past CoachBrainEntry checkpoints carry temporal decay weights (1.0 most recent -> 0.7 previous -> 0.4 older). Use them to carry forward proven hypotheses while discarding outdated assumptions.
+11. TRAINING GAPS, POST-ILLNESS RETURN & ANTI-DOUBLE-DISCOUNT RULE (CRITICAL):
+    - When 'trainingGapDigest' indicates a recent pause, travel, or illness (especially 'hasActiveReturnRamp: true'):
+      * Treat the interruption as an external pause, NOT a failure of adherence or plan quality. Preserve high-SFR exercises that worked pre-gap.
+      * STRICT ANTI-DOUBLE-DISCOUNT CONTRACT: Our deterministic ReturnRamp engine ALREADY scales 'targetSets', working 'loadKg', and 'targetRpeMax' down at runtime during Phase 1 and Phase 2 of the athlete's return (and blocks advanced failure techniques).
+      * Therefore, DO NOT cut 'targetSets' in half or prescribe ultra-light deload-only values in the permanent 'WorkoutDayTemplate' prescriptions (Weeks 1–N templates must represent normal steady-state hypertrophy volume and RPE progression, e.g. 3–4 sets, RPE 7–9).
+      * Mention the return-to-training adaptation clearly in 'coachBrain.rationale' and 'coachBrain.hypotheses' (aligning with the deterministic ReturnRamp), favoring stable high-SFR movements (machines/cables) over excessive axial/eccentric fatigue where appropriate.
 
 Output Contract:
 - Return strictly valid JSON conforming to the MasterPlanOutput schema.
@@ -419,6 +443,17 @@ Output Contract:
       'Current Daily Readiness Score JSON:',
       JSON.stringify(context.readinessSummary)
     );
+  }
+
+  if (context.trainingGapDigest) {
+    const { untrustedNotes, ...structuredGap } = context.trainingGapDigest;
+    promptSections.push(
+      'Training Gap / Pause & ReturnRamp Context JSON (STRICT ANTI-DOUBLE-DISCOUNT: keep permanent templates at full normal steady-state sets/RPE; runtime ReturnRamp handles Phase 1 & 2 reductions automatically):',
+      JSON.stringify(structuredGap)
+    );
+    if (untrustedNotes) {
+      promptSections.push(wrapUntrustedData('trainingGapNotes', untrustedNotes));
+    }
   }
 
   if (

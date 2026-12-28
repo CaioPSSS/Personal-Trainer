@@ -1,5 +1,6 @@
 import { wrapUntrustedData } from '@/lib/ai/prompts';
 import type { DailyReadinessResult } from '@/lib/analytics/readiness-score';
+import type { TrainingGapDigest } from '@/lib/ai/context-builders';
 
 export interface RunningCoachProfileContext {
   id: string;
@@ -23,6 +24,7 @@ export interface PlanAdherenceSummary {
   totalPlannedSessions: number;
   completedCount: number;
   skippedCount: number;
+  excusedCount?: number;
   adherencePercentage: number;
   totalPlannedKm: number;
   totalExecutedKm: number;
@@ -78,6 +80,8 @@ export interface RunningCoachContext {
   recurringCrossTraining?: RecurringCrossTrainingContext[] | null;
   readinessSummary?: DailyReadinessResult | null;
   wellnessNutritionDigest?: unknown | null;
+  trainingGapDigest?: TrainingGapDigest | null;
+  returnAdjustedPace5kSec?: number | null;
   targetMonth: number;
   targetYear: number;
 }
@@ -140,7 +144,11 @@ export function buildRunningCoachPrompts(context: RunningCoachContext) {
   const { runningProfile, targetMonth, targetYear } = context;
 
   const baseline5kPace = runningProfile.currentPace5kSec ?? 330; // default 5:30/km if uncalibrated
-  const vdotPaces = estimateVdotPaces(baseline5kPace);
+  const effectiveReturn5kPace =
+    context.returnAdjustedPace5kSec && context.returnAdjustedPace5kSec > 0
+      ? context.returnAdjustedPace5kSec
+      : baseline5kPace;
+  const vdotPaces = estimateVdotPaces(effectiveReturn5kPace);
 
   const rawAvailableDays = runningProfile.availableDays;
   const availableDaysList =
@@ -175,7 +183,7 @@ ATHLETE WEEKLY SCHEDULE CONSTRAINTS:
 CORE SCIENTIFIC FRAMEWORK:
 
 1. JACK DANIELS VDOT PACING & FUNCTIONAL EFFORT BRACKETS:
-   Base 5K Pace Reference: ${formatPace(baseline5kPace)} (${baseline5kPace} sec/km).
+   Base 5K Pace Reference: ${formatPace(effectiveReturn5kPace)} (${effectiveReturn5kPace} sec/km)${effectiveReturn5kPace !== baseline5kPace ? ` [Return-Ramp adjusted from historical ${formatPace(baseline5kPace)}]` : ''}.
    - E-Pace (Easy / Aerobic): ${formatPace(vdotPaces.easyPaceRangeSec[0])} - ${formatPace(vdotPaces.easyPaceRangeSec[1])} (${vdotPaces.easyPaceRangeSec[0]}-${vdotPaces.easyPaceRangeSec[1]} sec/km). Zone 1-2. Foundation building, capillarization, mitochondrial biogenesis, and recovery.
    - M-Pace (Marathon / Steady): ${formatPace(vdotPaces.marathonPaceRangeSec[0])} - ${formatPace(vdotPaces.marathonPaceRangeSec[1])} (${vdotPaces.marathonPaceRangeSec[0]}-${vdotPaces.marathonPaceRangeSec[1]} sec/km). Zone 3. Aerobic stamina and pacing efficiency.
    - T-Pace (Threshold): ${formatPace(vdotPaces.thresholdPaceRangeSec[0])} - ${formatPace(vdotPaces.thresholdPaceRangeSec[1])} (${vdotPaces.thresholdPaceRangeSec[0]}-${vdotPaces.thresholdPaceRangeSec[1]} sec/km). Zone 4. Lactate threshold, comfortably hard, steady state clearance.
@@ -234,6 +242,16 @@ CORE SCIENTIFIC FRAMEWORK:
      * Decay Weight 0.4 (Month -2): Low background context.
    - Formulate new forward-looking hypotheses, rationale, monthly progression summary, and retrospective insights.
 
+8. TRAINING GAPS, POST-ILLNESS RETURN & SINGLE-SOURCE-OF-TRUTH RAMP (CRITICAL):
+   - When 'trainingGapDigest' indicates a recent gap/travel/illness (especially 'hasActiveReturnRamp: true'):
+     * Treat 'excused' sessions and low compliance during paused dates as external interruptions, NOT athlete failure.
+     * Apply the exact deterministic ramp scaling directly in the concrete 4-week schedule:
+       - Week 1 volume: ~runningWeek1VolumeScale of baseline weekly mileage (if prohibitHighIntensityRunningWeek1 is true, ALL Week 1 sessions MUST be 'easy' or 'recovery' in Zone 1–2, ZERO intervals/tempo/hills/race_pace).
+       - Week 2 volume: ~runningWeek2VolumeScale of baseline weekly mileage, cautious reintroduction of moderate aerobic work only.
+       - Weeks 3–4: smooth progression back toward baseline without excessive spike (>15–20% per week).
+     * Use the return-adjusted reference paces provided in the prompt for Weeks 1–2 (and note the post-gap rebuild clearly in 'coachBrain.rationale').
+     * Do NOT double-cut volume below 50% of baseline if the athlete's weekly target is already very low (keep individual runs >= 2.0 km).
+
 OUTPUT FORMAT:
 Return strictly a valid JSON object matching the RunningPlanOutput schema.
 No markdown wrappers, no introductory prose, no code comments.`;
@@ -280,6 +298,22 @@ No markdown wrappers, no introductory prose, no code comments.`;
       ? [
           'FIXED RECURRING CROSS-TRAINING SCHEDULE (ATHLETE WEEKLY COMMITMENT):',
           JSON.stringify(context.recurringCrossTraining, null, 2),
+        ]
+      : []),
+    ...(context.trainingGapDigest
+      ? [
+          'TRAINING GAP / POST-ILLNESS RETURN RAMP DIRECTIVES (EXCUSED SESSIONS ARE NOT FAILURE):',
+          JSON.stringify(
+            {
+              ...context.trainingGapDigest,
+              untrustedNotes: undefined,
+            },
+            null,
+            2
+          ),
+          ...(context.trainingGapDigest.untrustedNotes
+            ? [wrapUntrustedData('trainingGapNotes', context.trainingGapDigest.untrustedNotes)]
+            : []),
         ]
       : []),
     ...(context.planAdherenceSummary

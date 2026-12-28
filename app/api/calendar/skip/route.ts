@@ -3,6 +3,7 @@ import { prisma } from '@/lib/prisma';
 import { unauthorizedResponse } from '@/lib/auth';
 import { resolveRequestTenant } from '@/lib/user-context';
 import { weekRangeOfISODate, shiftISODate } from '@/lib/dates';
+import { invalidateCalendarSyncCache } from '@/lib/scheduling/calendar-cache';
 import { parseAvailableDayIndices } from '@/lib/scheduling/strength-scheduler';
 import {
   extractPreservedISODate,
@@ -142,14 +143,20 @@ export async function POST(req: NextRequest) {
 
       if (event.referenceModel === 'RunningSession' && event.referenceId) {
         await tx.runningSession.updateMany({
-          where: { id: event.referenceId },
+          where: {
+            id: event.referenceId,
+            runningPlan: { runningProfileId: tenant.runningProfileId },
+          },
           data: { status: 'skipped' },
         });
       }
 
       if (event.referenceModel === 'CrossTrainingActivity' && event.referenceId) {
         await tx.crossTrainingActivity.updateMany({
-          where: { id: event.referenceId },
+          where: {
+            id: event.referenceId,
+            athleteProfileId: tenant.athleteProfileId,
+          },
           data: { status: 'skipped' },
         });
       }
@@ -167,6 +174,7 @@ export async function POST(req: NextRequest) {
       return updated;
     });
 
+    invalidateCalendarSyncCache(tenant.athleteProfileId);
     return NextResponse.json({
       success: true,
       strategy: skipStrategy,

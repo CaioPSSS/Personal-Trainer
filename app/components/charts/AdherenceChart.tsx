@@ -19,7 +19,9 @@ export interface AdherenceDataPoint {
   completedCount: number;
   plannedCount: number;
   skippedCount: number;
+  excusedCount?: number;
   percentage: number;
+  isPausedWeek?: boolean;
 }
 
 interface AdherenceChartProps {
@@ -58,11 +60,13 @@ export default function AdherenceChart({ data: initialData, mini = false }: Adhe
   }
 
   const totalCompleted = data.reduce((s, d) => s + d.completedCount, 0);
-  const totalAll = data.reduce(
+  const totalExcused = data.reduce((s, d) => s + (d.excusedCount ?? 0), 0);
+  const totalActive = data.reduce(
     (s, d) => s + d.completedCount + d.plannedCount + d.skippedCount,
     0
   );
-  const overallPct = totalAll > 0 ? Math.round((totalCompleted / totalAll) * 100) : 0;
+  const totalAll = totalActive + totalExcused;
+  const overallPct = totalActive > 0 ? Math.round((totalCompleted / totalActive) * 100) : 0;
 
   return (
     <div className="glass-card p-6 space-y-4">
@@ -116,7 +120,9 @@ export default function AdherenceChart({ data: initialData, mini = false }: Adhe
                       <div className="rounded-xl border border-slate-700 bg-slate-900/95 backdrop-blur-xl p-3 shadow-xl text-xs space-y-1.5">
                         <div className="flex items-center justify-between gap-4 font-bold text-slate-200 border-b border-slate-800 pb-1">
                           <span>{label}</span>
-                          <span className="text-emerald-400">{d.percentage}% Aderência</span>
+                          <span className={d.isPausedWeek ? 'text-sky-300' : 'text-emerald-400'}>
+                            {d.isPausedWeek ? 'Em Pausa' : `${d.percentage}% Aderência`}
+                          </span>
                         </div>
                         <div className="flex items-center justify-between gap-4 text-emerald-400">
                           <span>Concluídos:</span>
@@ -130,6 +136,12 @@ export default function AdherenceChart({ data: initialData, mini = false }: Adhe
                           <span>Pulados:</span>
                           <span className="font-bold">{d.skippedCount}</span>
                         </div>
+                        {(d.excusedCount ?? 0) > 0 && (
+                          <div className="flex items-center justify-between gap-4 text-slate-400">
+                            <span>Em Pausa (Abonados):</span>
+                            <span className="font-bold">{d.excusedCount}</span>
+                          </div>
+                        )}
                       </div>
                     );
                   }
@@ -143,6 +155,7 @@ export default function AdherenceChart({ data: initialData, mini = false }: Adhe
                     completedCount: 'Concluídos',
                     plannedCount: 'Planejados',
                     skippedCount: 'Pulados',
+                    excusedCount: 'Em Pausa',
                   };
                   return (
                     <span className="text-slate-300 font-medium">
@@ -170,6 +183,13 @@ export default function AdherenceChart({ data: initialData, mini = false }: Adhe
                 name="skippedCount"
                 stackId="a"
                 fill="#ef4444"
+                radius={[0, 0, 0, 0]}
+              />
+              <Bar
+                dataKey="excusedCount"
+                name="excusedCount"
+                stackId="a"
+                fill="#475569"
                 radius={[4, 4, 0, 0]}
               />
             </BarChart>

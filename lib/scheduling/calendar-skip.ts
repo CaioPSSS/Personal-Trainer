@@ -123,6 +123,7 @@ export function planCollisionAwareReschedule(params: {
         (ev) =>
           ev.eventType === 'strength' &&
           ev.status !== 'skipped' &&
+          ev.status !== 'excused' &&
           ev.id !== skippedEvent.id &&
           !sortedItems.some((s) => s.id === ev.id)
       )
@@ -131,7 +132,7 @@ export function planCollisionAwareReschedule(params: {
 
   const highImpactDates = new Set<string>();
   for (const ev of occupiedEvents) {
-    if (ev.status === 'skipped') continue;
+    if (ev.status === 'skipped' || ev.status === 'excused') continue;
     if (isHighImpactRun(ev) || isHeavyLegCrossTraining(ev)) {
       highImpactDates.add(ev.date);
     }

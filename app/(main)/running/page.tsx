@@ -35,6 +35,9 @@ import RunningDebriefModal from '@/app/components/RunningDebriefModal';
 import HealthDisclaimer from '@/app/components/HealthDisclaimer';
 import { formatHrZone } from '@/lib/labels';
 import CycleRenewalPrompt from '@/app/components/CycleRenewalPrompt';
+import TrainingGapBanner from '@/app/components/TrainingGapBanner';
+import type { ActiveReturnRampState } from '@/lib/training-gaps/return-ramp';
+import type { RacePredictionItem } from '@/lib/running/vdot-predictor';
 import {
   predictRaceTimesFrom5kPace,
   estimateVdotFrom5kPaceSec,
@@ -214,6 +217,9 @@ export default function RunningPage() {
   const [stravaStatus, setStravaStatus] = useState<StravaStatusData | null>(null);
   const [paceData, setPaceData] = useState<PaceDataPoint[] | undefined>(undefined);
   const [volumeData, setVolumeData] = useState<VolumeDataPoint[] | undefined>(undefined);
+  const [returnAdjustedVdot, setReturnAdjustedVdot] = useState<number | null>(null);
+  const [returnAdjustedPredictions, setReturnAdjustedPredictions] = useState<RacePredictionItem[] | null>(null);
+  const [activeReturnRamp, setActiveReturnRamp] = useState<ActiveReturnRampState | null>(null);
 
   // Expanded cards state
   const [expandedSessions, setExpandedSessions] = useState<Record<string, boolean>>({});
@@ -523,6 +529,19 @@ export default function RunningPage() {
         const analyticsData = await analyticsRes.json();
         setPaceData(Array.isArray(analyticsData.paceData) ? analyticsData.paceData : []);
         setVolumeData(Array.isArray(analyticsData.volumeData) ? analyticsData.volumeData : []);
+        setReturnAdjustedVdot(
+          typeof analyticsData.returnAdjustedVdot === 'number'
+            ? analyticsData.returnAdjustedVdot
+            : null
+        );
+        setReturnAdjustedPredictions(
+          Array.isArray(analyticsData.returnAdjustedPredictions)
+            ? analyticsData.returnAdjustedPredictions
+            : null
+        );
+        setActiveReturnRamp(
+          analyticsData.returnRamp?.isActive ? analyticsData.returnRamp : null
+        );
       } else {
         setPaceData((prev) => prev ?? []);
         setVolumeData((prev) => prev ?? []);
@@ -803,16 +822,18 @@ export default function RunningPage() {
     );
   }
 
-  // Plan progress calculations
+  // Plan progress calculations (excluding excused pause sessions from denominator)
   const totalSessions = activePlan.sessions.length;
   const completedSessions = activePlan.sessions.filter((s) => s.status === 'completed').length;
   const skippedSessions = activePlan.sessions.filter((s) => s.status === 'skipped').length;
-  const progressPct = totalSessions > 0 ? Math.round((completedSessions / totalSessions) * 100) : 0;
+  const excusedSessions = activePlan.sessions.filter((s) => s.status === 'excused').length;
+  const activeSessionsTotal = Math.max(0, totalSessions - excusedSessions);
+  const progressPct =
+    activeSessionsTotal > 0 ? Math.round((completedSessions / activeSessionsTotal) * 100) : 0;
 
-  const totalPlannedKm = activePlan.sessions.reduce(
-    (acc, s) => acc + (s.totalDistanceKm || 0),
-    0
-  );
+  const totalPlannedKm = activePlan.sessions
+    .filter((s) => s.status !== 'excused')
+    .reduce((acc, s) => acc + (s.totalDistanceKm || 0), 0);
   const completedKm = activePlan.sessions.reduce((acc, s) => {
     if (s.executions && s.executions.length > 0) {
       return acc + s.executions.reduce((sum, exec) => sum + (exec.distanceKm || 0), 0);
@@ -877,6 +898,14 @@ export default function RunningPage() {
 
       {/* Automatic Cycle Renewal Suggestion for Running */}
       <CycleRenewalPrompt scope="running" onRenewed={reloadRunningData} />
+
+      {/* Training Gap / Active Return Ramp Banner for Running */}
+      <TrainingGapBanner
+        scope="running"
+        onUpdated={() => {
+          void reloadRunningData();
+        }}
+      />
 
       {/* Unlinked Runs Alert Banner */}
       {unlinkedCount > 0 && (
@@ -1195,7 +1224,8 @@ export default function RunningPage() {
         <div className="flex justify-between items-center text-xs">
           <span className="font-semibold text-slate-300">Progresso do Ciclo Mensal</span>
           <span className="text-emerald-400 font-bold">
-            {completedSessions} de {totalSessions} treinos concluídos ({progressPct}%)
+            {completedSessions} de {activeSessionsTotal} treinos ativos ({progressPct}%)
+            {excusedSessions > 0 ? ` • ${excusedSessions} em pausa` : ''}
           </span>
         </div>
         <div className="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden flex">
@@ -1234,10 +1264,28 @@ export default function RunningPage() {
             </div>
           </div>
 
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-mono font-bold self-start sm:self-auto">
-            <span>VDOT Atual: {currentVdot}</span>
+          <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-mono font-bold">
+              <span>VDOT Histórico: {currentVdot}</span>
+            </div>
+            {activeReturnRamp?.isActive && returnAdjustedVdot != null && (
+              <div
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-400/35 text-amber-200 text-xs font-mono font-bold"
+                title={`Ajuste temporário de +${activeReturnRamp.runningPaceDecayPercent}% no ritmo durante ${activeReturnRamp.phaseLabelPTBR}`}
+              >
+                <span>🛡️ Readaptação: ~VDOT {returnAdjustedVdot}</span>
+              </div>
+            )}
           </div>
         </div>
+
+        {activeReturnRamp?.isActive && returnAdjustedPredictions && returnAdjustedPredictions.length > 0 && (
+          <div className="rounded-xl border border-amber-500/25 bg-amber-950/20 px-3.5 py-2 text-[11px] text-amber-200/90">
+            Rampa de Retorno ativa (+{activeReturnRamp.runningPaceDecayPercent}% pace): referência temporária de 5K em{' '}
+            <strong className="font-mono">{returnAdjustedPredictions[0].formattedPace}</strong>{' '}
+            (histórico preservado abaixo).
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {racePredictions.map((pred) => (
@@ -1288,6 +1336,7 @@ export default function RunningPage() {
             const isExpanded = !!expandedSessions[session.id];
             const isCompleted = session.status === 'completed';
             const isSkipped = session.status === 'skipped';
+            const isExcused = session.status === 'excused';
             const isPlanned = session.status === 'planned';
 
             return (
@@ -1296,6 +1345,8 @@ export default function RunningPage() {
                 className={`rounded-2xl border transition-all duration-200 space-y-3 p-4 flex flex-col justify-between ${
                   isCompleted
                     ? 'border-emerald-500/40 bg-emerald-950/20'
+                    : isExcused
+                    ? 'border-sky-500/30 bg-sky-950/20 opacity-75 hover:opacity-100'
                     : isSkipped
                     ? 'border-slate-800 bg-slate-900/30 opacity-40 hover:opacity-75'
                     : 'border-slate-800/80 bg-slate-900/60 hover:border-emerald-500/40'
@@ -1310,6 +1361,10 @@ export default function RunningPage() {
                       <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-300 bg-emerald-500/20 px-2 py-0.5 rounded-full border border-emerald-500/30">
                         <CheckCircle2 className="w-3 h-3" />
                         Feito
+                      </span>
+                    ) : isExcused ? (
+                      <span className="text-[10px] font-semibold text-sky-300 bg-sky-500/15 px-2 py-0.5 rounded-full border border-sky-500/30">
+                        Em Pausa
                       </span>
                     ) : isSkipped ? (
                       <span className="text-[10px] font-semibold text-slate-400 bg-slate-800/80 px-2 py-0.5 rounded-full border border-slate-700">
